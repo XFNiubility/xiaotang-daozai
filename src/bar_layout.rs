@@ -19,9 +19,59 @@ pub(crate) const PERFORMANCE: usize = 10;
 pub(crate) const BLUETOOTH:usize=11;
 const WIDTHS: [f32; 12] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0,0.0,0.0];
 
-pub(crate) const DEFAULT_ORDER: [usize;8]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS,PERFORMANCE];
-pub(crate) fn valid_order(order:&[usize])->bool {
-    order.len()==DEFAULT_ORDER.len() && DEFAULT_ORDER.iter().all(|slot|order.iter().filter(|value|*value==slot).count()==1)
+pub(crate) const DEFAULT_ORDER: [usize;9]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS,PERFORMANCE,BLUETOOTH];
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ResidentItem {
+    Builtin(usize),
+    Plugin(String),
+}
+
+impl ResidentItem {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Builtin(slot) => slot.to_string(),
+            Self::Plugin(id) => format!("plugin:{id}"),
+        }
+    }
+
+    pub(crate) fn parse_order(value: &str) -> Vec<Self> {
+        let mut order = Vec::new();
+        for key in value.split(',') {
+            let item = if let Some(id) = key.strip_prefix("plugin:") {
+                if id.is_empty() { return Vec::new(); }
+                Self::Plugin(id.to_owned())
+            } else if let Ok(slot) = key.parse() {
+                Self::Builtin(slot)
+            } else {
+                return Vec::new();
+            };
+            if order.contains(&item) { return Vec::new(); }
+            order.push(item);
+        }
+        // 旧设置只有内置组件编号，缺少的组件补回原有默认位置。
+        let builtin_count = order.iter().filter(|item| matches!(item, Self::Builtin(_))).count();
+        if builtin_count == 6 && !order.contains(&WEATHER.into()) {
+            if let Some(clock) = order.iter().position(|item| *item == CLOCK.into()) {
+                order.insert(clock + 1, WEATHER.into());
+            }
+        }
+        if (6..=7).contains(&builtin_count) && !order.contains(&PERFORMANCE.into()) {
+            order.push(PERFORMANCE.into());
+        }
+        if (6..=8).contains(&builtin_count) && !order.contains(&BLUETOOTH.into()) {
+            order.push(BLUETOOTH.into());
+        }
+        if order.iter().any(|item| matches!(item, Self::Builtin(slot) if !DEFAULT_ORDER.contains(slot)))
+            || !DEFAULT_ORDER.iter().all(|&slot| order.contains(&slot.into())) {
+            return Vec::new();
+        }
+        order
+    }
+}
+
+impl From<usize> for ResidentItem {
+    fn from(slot: usize) -> Self { Self::Builtin(slot) }
 }
 
 pub(crate) fn animations_enabled()->bool {
@@ -90,23 +140,30 @@ impl Layout {
         self.width+=extra;self.widths[slot]=width;self.x[slot]=Some(self.width/2.0-16.0-width/2.0);
     }
     #[cfg(feature = "sdk-js")]
-    pub(crate) fn append_pinned(&mut self, widths: &[f32], limit: f32) {
-        let minimum: f32 = widths.iter().map(|width| width.min(58.0)).sum();
-        let extra = widths.iter().sum::<f32>() - minimum;
-        let budget = (limit - self.width - widths.len() as f32 * 12.0).max(0.0);
+    pub(crate) fn append_pinned(&mut self, widths: impl ExactSizeIterator<Item = f32> + Clone, limit: f32) {
+        let count = widths.len();
+        if count == 0 { return; }
+        let (minimum, total) = widths.clone().fold((0.0, 0.0), |(base, total), w| (base + w.min(58.0), total + w));
+        let extra = total - minimum;
+        let budget = (limit - self.width - count as f32 * 12.0).max(0.0);
         let base_fraction = if minimum > 0.0 { (budget / minimum).min(1.0) } else { 1.0 };
-        let room = budget - minimum;
-        let fraction = if extra > 0.0 { (room / extra).clamp(0.0, 1.0) } else { 1.0 };
-        for &width in widths {
+        let fraction = if extra > 0.0 { ((budget - minimum) / extra).clamp(0.0, 1.0) } else { 1.0 };
+
+        // 先按原坐标追加，最后统一居中。
+        self.x.reserve(count);
+        self.widths.reserve(count);
+        let old_width = self.width;
+        for width in widths {
             let base = width.min(58.0);
-            let slot = self.x.len();
-            self.x.push(None);
-            self.widths.push(0.0);
-            self.append_slot(slot, base * base_fraction + (width - base) * fraction);
+            let actual = base * base_fraction + (width - base) * fraction;
+            self.width += actual + 12.0;
+            self.x.push(Some(self.width - old_width / 2.0 - 16.0 - actual / 2.0));
+            self.widths.push(actual);
         }
+        let shift = (self.width - old_width) / 2.0;
+        for x in self.x.iter_mut().flatten() { *x -= shift; }
     }
-    #[cfg(feature = "sdk-js")]
-    pub(crate) fn pinned_slots(&self) -> impl Iterator<Item = usize> {
+    pub(crate) fn pinned_slots(&self) -> std::ops::Range<usize> {
         (WIDTHS.len() + self.quotas.saturating_sub(3))..self.x.len()
     }
     pub fn quota_slots(&self)->impl Iterator<Item=usize> { (0..self.quotas).map(quota_slot) }
@@ -131,16 +188,32 @@ impl Layout {
         for x in self.x.iter_mut().flatten() {*x+=if *x<center {removed/2.0}else{-removed/2.0};}
     }
     pub fn reorder(&mut self,order:&[usize]) {
-        if !valid_order(order){return;}
+        if order.is_empty(){return;}
         let original=self.x.clone();
         let mut cursor=original.iter().enumerate().filter_map(|(i,x)|x.map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
-        for slot in order.iter().copied().chain(std::iter::once(BELL)) {
+        let unlisted_pins = self.pinned_slots().filter(|slot| !order.contains(slot));
+        for slot in order.iter().copied().chain(std::iter::once(BELL)).chain(unlisted_pins) {
             let slots:Vec<usize>=if slot==QUOTA{self.quota_slots().collect()}else{vec![slot]};
             let left=slots.iter().filter_map(|&i|original[i].map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
             let right=slots.iter().filter_map(|&i|original[i].map(|x|x+self.widths[i]/2.0)).fold(f32::NEG_INFINITY,f32::max);
             if !left.is_finite(){continue;}
             for i in slots {if let Some(x)=original[i]{self.x[i]=Some(cursor+x-left);}}
             cursor+=right-left+12.0;
+        }
+    }
+    /// 放不下时从排在最后的组件开始收起，其余组件最多缩到 `min_scale`。`keep` 里的不收，至少留一个。
+    pub(crate) fn fit(&mut self,limit:f32,min_scale:f32,keep:&[usize]) {
+        while self.width*min_scale>limit {
+            let shown:Vec<_>=self.x.iter().enumerate().filter_map(|(slot,x)|x.map(|x|(slot,x))).collect();
+            if shown.len()<2 {return;}
+            let Some(&(slot,center))=shown.iter().filter(|(slot,_)|!keep.contains(slot)).max_by(|a,b|a.1.total_cmp(&b.1)) else {return;};
+            let (left,right)=(center-self.widths[slot]/2.0,center+self.widths[slot]/2.0);
+            let before=shown.iter().filter(|(_,x)|*x<center).map(|&(i,x)|x+self.widths[i]/2.0).fold(f32::NEG_INFINITY,f32::max);
+            let after=shown.iter().filter(|(_,x)|*x>center).map(|&(i,x)|x-self.widths[i]/2.0).fold(f32::INFINITY,f32::min);
+            let removed=right-left+if before.is_finite() {left-before}else{after-right};
+            self.x[slot]=None;
+            for x in self.x.iter_mut().flatten() {*x+=if *x>center {-removed/2.0}else{removed/2.0};}
+            self.width=(self.width-removed).max(96.0);
         }
     }
     /// 圆环换边经过时钟时，暂时淡出时钟，避免移动中相互遮挡。
@@ -205,10 +278,34 @@ impl Motion {
 mod tests {
     #[cfg(feature = "sdk-js")]
     #[test]
+    fn batched_pins_preserve_padding_and_positions_at_each_compression_level() {
+        for count in [0usize, 1, 6, 48] {
+            for space in [0.0, 100.0, 420.0, f32::INFINITY] {
+                let mut layout = Layout::new(true, 4, true, false, false, false, true);
+                let original = layout.clone();
+                let limit = layout.width + space;
+                layout.append_pinned((0..count).map(|i| if i % 2 == 0 { 24.0 } else { 132.0 }), limit);
+                let mut expected = original;
+                for slot in layout.pinned_slots() {
+                    expected.x.push(None);
+                    expected.widths.push(0.0);
+                    expected.append_slot(slot, layout.widths[slot]);
+                }
+                assert_eq!(layout.width, expected.width);
+                for (a, b) in layout.x.iter().zip(expected.x) {
+                    assert_eq!(a.is_some(), b.is_some());
+                    assert!((a.unwrap_or_default() - b.unwrap_or_default()).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "sdk-js")]
+    #[test]
     fn pinned_slots_share_available_width_without_covering_other_items() {
         let mut layout = Layout::new(true, 4, false, false, false, false, false);
         let available = layout.width + 420.0;
-        layout.append_pinned(&[38.0, 132.0, 88.0, 80.0, 150.0], available);
+        layout.append_pinned([38.0, 132.0, 88.0, 80.0, 150.0].into_iter(), available);
         let slots: Vec<_> = layout.pinned_slots().collect();
         assert_eq!(slots.len(), 5);
         assert_eq!(layout.widths[slots[0]], 38.0);
@@ -235,6 +332,28 @@ mod tests {
         }
     }
     use super::*;
+    #[test]
+    fn narrow_slots_drop_items_from_the_tail_without_overlap(){
+        for limit in [420.0,300.0,200.0,120.0,60.0] {
+            let mut layout=Layout::new(true,4,true,true,false,true,true);
+            layout.add_performance(150.0);
+            layout.reorder(&DEFAULT_ORDER);
+            let before=layout.clone();
+            layout.fit(limit,0.85,&[BELL,PET]);
+            assert!(layout.x[PET].is_some() && layout.width<=before.width);
+            assert!(layout.width*0.85<=limit || layout.x.iter().flatten().count()<=2,"{limit}：{}",layout.width);
+            // 留下的是排在前面的组件，相邻间距不变，整排仍然居中。
+            let kept:Vec<_>=before.x.iter().enumerate().filter(|(i,_)|*i!=PET).filter_map(|(i,x)|x.map(|x|(x,layout.x[i].is_some()))).collect();
+            let first_dropped=kept.iter().filter(|(_,on)|!on).map(|(x,_)|*x).fold(f32::INFINITY,f32::min);
+            assert!(kept.iter().all(|(x,on)|*on==(*x<first_dropped)));
+            let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|(x-layout.widths[i]/2.0,x+layout.widths[i]/2.0))).collect();
+            boxes.sort_by(|a,b|a.0.total_cmp(&b.0));
+            assert!(boxes.windows(2).all(|pair|pair[1].0-pair[0].1>=6.9));
+            assert!((boxes[0].0+boxes.last().unwrap().1).abs()<0.5,"{limit}：{boxes:?}");
+        }
+        let mut wide=Layout::new(true,2,false,false,false,false,true);let before=wide.x.clone();
+        wide.fit(600.0,0.85,&[]);assert_eq!(wide.x,before,"放得下时不变");
+    }
     #[test]
     fn date_group_resizes_clock_slot_without_overlapping_other_items(){
         for width in [31.0,105.0,162.0]{
@@ -273,8 +392,7 @@ mod tests {
     }
     #[test]
     fn weather_can_be_reordered_independently_of_the_clock(){
-        let order=[WEATHER,FOCUS,MUSIC,QUOTA,CLOCK,PET,BATTERY,PERFORMANCE];
-        assert!(valid_order(&order),"天气应有独立的排列位置");
+        let order=[WEATHER,FOCUS,MUSIC,QUOTA,CLOCK,PET,BATTERY,PERFORMANCE,BLUETOOTH];
         for quotas in 0..=5 {for enabled in [false,true] {
             let mut layout=Layout::new(true,quotas,true,true,false,true,enabled);
             layout.reorder(&order);layout.widen(WEATHER,18.0);layout.widen_clock(40.0);
@@ -285,7 +403,7 @@ mod tests {
         }}
     }
     #[test] fn deepseek_balance_follows_more_and_never_overlaps(){
-        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE]] {for quotas in 1..=6 {for battery in [false,true]{
+        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE,BLUETOOTH]] {for quotas in 1..=6 {for battery in [false,true]{
             let mut layout=Layout::new(battery,quotas,true,true,false,true,false);layout.reorder(&order);layout.balance_tail(quotas-1,76.0);layout.widen_clock(40.0);
             let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|{let width=layout.widths[i];(x-width/2.0,x+width/2.0)})).collect();boxes.sort_by(|a,b|a.0.total_cmp(&b.0));
             assert!(boxes.windows(2).all(|p|p[1].0-p[0].1>=6.9));assert!(boxes.last().unwrap().1<=layout.width/2.0-15.9);
@@ -294,7 +412,7 @@ mod tests {
     }
     #[test]
     fn clock_12h_keeps_components_separate_in_custom_orders(){
-        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE]] {
+        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE,BLUETOOTH]] {
             for quotas in 0..=5 {
                 let mut layout=Layout::new(true,quotas,true,true,false,true,false);
                 layout.reorder(&order);layout.widen_clock(40.0);
@@ -311,9 +429,7 @@ mod tests {
     }
     #[test]
     fn custom_order_preserves_groups_and_hidden_positions(){
-        assert!(!valid_order(&[0,0,2,6,7,9]));
-        assert!(!valid_order(&[0,1,2]));
-        let order=[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE];
+        let order=[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE,BLUETOOTH];
         for battery in [false,true]{for count in 0..=5 {
             let mut layout=Layout::new(battery,count,true,true,false,true,false);
             let width=layout.width;layout.reorder(&order);
@@ -341,9 +457,10 @@ mod tests {
     }
     #[test]
     fn performance_width_keeps_extra_quota_slots_separate(){
+        let mask=crate::performance::Metric::ALL.into_iter().fold(0,|bits,m|bits|m.bit());
         for style in crate::performance::BarStyle::ALL {
             let mut layout=Layout::new(true,7,true,true,false,true,true);
-            layout.add_performance(style.width(0x1ff));
+            layout.add_performance(style.width(mask,&[]));
             let mut order=DEFAULT_ORDER;order.reverse();layout.reorder(&order);
             layout.balance_tail(6,58.0);layout.widen_clock(24.0);
             let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|(x-layout.widths[i]/2.0,x+layout.widths[i]/2.0))).collect();
@@ -355,7 +472,7 @@ mod tests {
     }
     #[test]
     fn weather_defaults_after_the_clock_and_preserves_custom_spacing(){
-        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE],[QUOTA,MUSIC,CLOCK,WEATHER,PET,FOCUS,BATTERY,PERFORMANCE]] {
+        for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY,PERFORMANCE,BLUETOOTH],[QUOTA,MUSIC,CLOCK,WEATHER,PET,FOCUS,BATTERY,PERFORMANCE,BLUETOOTH]] {
             for quotas in 0..=3 {for battery in [false,true] {
                 let mut layout=Layout::new(battery,quotas,true,true,false,true,true);
                 layout.reorder(&order);

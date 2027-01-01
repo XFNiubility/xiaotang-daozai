@@ -8,6 +8,44 @@ use serde_json::json;
 
 const START: i64 = 1_795_500_000;
 
+#[test]
+fn pinned_flow_shows_the_full_text_to_its_end() {
+    let text = "核对常驻文字".repeat(30) + "完整末尾";
+    let canvas = |text: &str| Canvas::parse_pinned(json!({
+        "width": 150,
+        "nodes": [{"text":text,"at":[15,15],"size":11,"max_width":135,
+            "loop":{"kind":"flow","period_ms":60000}}]
+    })).unwrap().1;
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let c = Card::new(ui, Pos2::ZERO, ui.clip_rect());
+            let mut short = canvas("便签").nodes;
+            assert!(!pinned_text_flow(&c, &mut short, Transform::new(1.0), 80.0, Duration::ZERO));
+            assert!(short[0].looping.is_none());
+            for (elapsed, expect_at_start) in [(Duration::ZERO, true), (Duration::from_millis(59700), false)] {
+                let mut nodes = canvas(&text).nodes;
+                assert!(pinned_text_flow(&c, &mut nodes, Transform::new(1.0), 80.0, elapsed));
+                let Kind::Group { group, clip: Some(clip), .. } = &nodes[0].kind else {
+                    panic!("滚动文字应固定裁剪区域");
+                };
+                assert_eq!(clip[2].initial(), 65.0);
+                let Kind::Text { text: displayed, max_width: None, at, .. } = &group[0].kind else {
+                    panic!("裁剪组内应保留未截断文字");
+                };
+                assert_eq!(displayed, &text);
+                if expect_at_start {
+                    assert_eq!(at[0].initial(), 15.0);
+                } else {
+                    let bounds = hit::bounds(&c, &group[0], Transform::new(1.0));
+                    assert!((bounds.right() - 80.0).abs() < 1.0, "{bounds:?}");
+                }
+            }
+        });
+    });
+}
+
 fn theme() -> CanvasTheme {
     CanvasTheme {
         palette: Some(GLASS_DARK),
@@ -57,6 +95,7 @@ fn frame(
                         card.rect(16.0, 42.0, 387.0, canvas.height),
                         theme(),
                         LiveOptions {
+                            interaction_interval: Duration::from_secs_f64(1.0 / 144.0),
                             now: DateTime::from_timestamp_millis(
                                 START * 1000 + (time * 1000.0).round() as i64,
                             )
@@ -64,6 +103,7 @@ fn frame(
                             revision,
                             allow_action: true,
                             interactive: true,
+                            pinned_elapsed: None,
                         },
                         |_, _, _| None,
                     );
@@ -115,6 +155,42 @@ fn plugin_canvas_hover_hint_stays_inside_the_canvas() {
 }
 
 #[test]
+fn plugin_canvas_hover_details_fit_even_when_the_page_is_short() {
+    let canvas = Arc::new(Canvas::parse(json!({
+        "height": 80,
+        "nodes": [{"rect":[364,0,23,25], "fill":"$card", "hit":{"action":"show"},
+            "hover":{"details":["设备状态","电量充足","最近已连接","第四行","第五行"]}}]
+    })).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let (output, result) = frame(&ctx, &canvas, 1.0, 1, vec![Event::PointerMoved(pos2(397.0, 50.0))], true);
+    let area = Rect::from_min_max(pos2(16.0, 42.0), pos2(403.0, 122.0));
+    let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if ["设备状态", "电量充足", "最近已连接", "第五行"]
+            .iter().any(|label| text.galley.text().starts_with(label)) => {
+            assert!(area.contains_rect(shape.clip_rect) && shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+            Some(text.galley.text())
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(&texts[..2], &["设备状态", "电量充足"]);
+    assert_eq!(texts.len(), 3);
+    assert!(texts[2].ends_with('…'));
+    assert!(result.hit.is_none());
+}
+
+#[test]
+fn high_refresh_keeps_canvas_loop_at_30_hz() {
+    let canvas = Arc::new(Canvas::parse(json!({"height":80,"nodes":[
+        {"circle":[20,20,10],"fill":"#FFFFFF","loop":{"kind":"pulse","period_ms":800}}
+    ]})).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let (_, result) = frame(&ctx, &canvas, 0.0, 1, vec![], true);
+    assert_eq!(result.repaint_after, Some(Duration::from_nanos(33_333_334)));
+}
+
+#[test]
 fn plugin_canvas_live_demo_shows_rolling_digits_and_scrolls_inside_the_group() {
     let runtime = rquickjs::Runtime::new().unwrap();
     let js = rquickjs::Context::full(&runtime).unwrap();
@@ -142,7 +218,7 @@ fn plugin_canvas_live_demo_shows_rolling_digits_and_scrolls_inside_the_group() {
     }
     let (output, result) = frame(&ctx, &canvas, 1.0, 1, vec![], true);
     assert!(result.animating);
-    assert_eq!(result.repaint_after, Some(Duration::from_nanos(16_666_667)));
+    assert_eq!(result.repaint_after, Some(Duration::from_secs_f64(1.0 / 144.0)));
     consume(&output);
     let (output, result) = frame(&ctx, &canvas, 1.12, 1, vec![], true);
     assert!(result.animating);
@@ -231,7 +307,7 @@ fn plugin_canvas_static_frame_and_revision_safe_hit() {
 }
 
 #[test]
-fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
+fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_breathes_when_visible() {
     let ctx = egui::Context::default();
     theme::load_fonts(&ctx);
     let image = image::RgbaImage::from_pixel(144, 1440, image::Rgba([12, 228, 97, 255]));
@@ -240,64 +316,153 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
     let mut sheets = std::array::from_fn(|_| None);
     sheets[crate::pet_expressions::Expression::Praised as usize] = Some(bytes.into_inner());
     let sheets = Arc::new(sheets);
-    for (mood, animated) in [("praised", true), ("sleeping", false)] {
+    let animations_enabled = crate::bar_layout::animations_enabled();
+    let mut time = 0.0;
+    for (mood, motion, animation_interval) in [
+        ("praised", "run", crate::display_layout::DEFAULT_INTERACTION_INTERVAL),
+        ("sleeping", "none", std::time::Duration::from_millis(100)),
+    ] {
         let canvas = Arc::new(
             Canvas::parse(json!({"height":80,"nodes":[
-                {"pet":{"id":"runner","at":[45,40],"size":28,"mood":mood,"motion":"none"}}
+                {"pet":{"id":"runner","at":[45,40],"size":28,"mood":mood,"motion":motion}}
             ]}))
             .unwrap(),
         );
         let panel = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 80.0));
         let mut result = LiveResult::default();
-        let out = ctx.run(
-            RawInput {
-                screen_rect: Some(panel),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let c = Card::new(ui, Pos2::ZERO, panel);
-                        result = draw_live_with_pet(
-                            &c,
-                            "pet-sheet",
-                            &canvas,
-                            panel,
-                            CanvasTheme {
-                                palette: None,
-                                background: Color32::BLACK,
-                                accent: None,
-                            },
-                            LiveOptions {
-                                now: DateTime::from_timestamp(START, 0).unwrap(),
-                                revision: 1,
-                                allow_action: false,
-                                interactive: false,
-                            },
-                            Some(Arc::clone(&sheets)),
-                            |_, _, _| None,
-                        );
-                    });
-            },
-        );
-        if animated {
-            assert!(out
-                .textures_delta
-                .set
-                .iter()
-                .any(|(_, delta)| match &delta.image {
-                    egui::ImageData::Color(image) =>
-                        image.size == [144, 1440]
-                            && image.pixels.first() == Some(&Color32::from_rgb(12, 228, 97)),
-                    _ => false,
-                }));
-        } else {
-            assert!(out
-                .shapes
-                .iter()
-                .any(|entry| matches!(entry.shape, egui::Shape::Path(_))));
-            assert_eq!(result.repaint_after, None);
+        let mut first_sleep_paths = None;
+        let mut last_sleep_paths = None;
+        for frame in 0..=15 {
+            let now = time;
+            time += animation_interval.as_secs_f64();
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(panel),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let c = Card::new(ui, Pos2::ZERO, panel);
+                            result = draw_live_with_pet(
+                                &c,
+                                "pet-sheet",
+                                &canvas,
+                                panel,
+                                CanvasTheme {
+                                    palette: None,
+                                    background: Color32::BLACK,
+                                    accent: None,
+                                },
+                                LiveOptions {
+                                    interaction_interval: animation_interval,
+                                    now: DateTime::from_timestamp(START, 0).unwrap(),
+                                    revision: 1,
+                                    allow_action: false,
+                                    interactive: false,
+                                    pinned_elapsed: None,
+                                },
+                                Some(Arc::clone(&sheets)),
+                                |_, _, _| None,
+                            );
+                        });
+                },
+            );
+            let expected = animations_enabled.then_some(animation_interval);
+            assert_eq!(result.repaint_after, expected);
+            if mood == "praised" && frame == 0 {
+                assert!(out
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(_, delta)| match &delta.image {
+                        egui::ImageData::Color(image) =>
+                            image.size == [144, 1440]
+                                && image.pixels.first() == Some(&Color32::from_rgb(12, 228, 97)),
+                        _ => false,
+                    }));
+            }
+            if mood == "sleeping" {
+                let paths = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Path(path) => Some(path.points.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                match frame {
+                    0 => first_sleep_paths = Some(paths),
+                    15 => last_sleep_paths = Some(paths),
+                    _ => {}
+                }
+            }
+        }
+        if mood == "sleeping" && animations_enabled {
+            assert_ne!(
+                first_sleep_paths.unwrap(),
+                last_sleep_paths.unwrap(),
+                "可见的睡眠姿态应有呼吸起伏"
+            );
         }
     }
+}
+
+
+#[test]
+fn launcher_canvas_clicks_delete_and_reorders_with_a_single_release() {
+    use eframe::egui::PointerButton;
+    let canvas = Arc::new(Canvas::parse(json!({
+        "height": 101,
+        "nodes": [
+            {"id": "tile-a", "translate": [0, 20], "clip": [0, 0, 64, 60],
+                "hit": {"reorder": {"click": "launch-a"}}, "group": [
+                    {"rect": [12, 12, 30, 30], "fill": "$accent"},
+                    {"translate": [44, 10], "clip": [-10, -10, 20, 20],
+                        "group": [{"rect": [-10, -10, 20, 20]}, {"circle": [0, 0, 7], "fill": "#FF4444"}],
+                        "hit": {"action": "delete-a"}}
+                ]},
+            {"id": "tile-b", "translate": [70, 20], "clip": [0, 0, 64, 60],
+                "hit": {"reorder": {"click": "launch-b"}}, "group": [
+                    {"rect": [12, 12, 30, 30], "fill": "$accent"}
+                ]}
+        ]
+    })).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let at = |x: f32, y: f32| Pos2::new(16.0 + x, 42.0 + y);
+    let press = |pos, pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+
+    let badge = at(44.0, 30.0);
+    frame(&ctx, &canvas, 0.0, 1, vec![Event::PointerMoved(badge)], true);
+    frame(&ctx, &canvas, 0.03, 1, vec![press(badge, true)], true);
+    let (_, delete) = frame(&ctx, &canvas, 0.06, 1, vec![press(badge, false)], true);
+    assert_eq!(delete.hit, Some(Hit::Action("delete-a".into())));
+    assert!(delete.reorder.is_none());
+
+    let first = at(28.0, 50.0);
+    let second = at(98.0, 50.0);
+    frame(&ctx, &canvas, 0.09, 1, vec![Event::PointerMoved(second)], true);
+    frame(&ctx, &canvas, 0.10, 1, vec![press(second, true)], true);
+    let (_, tap) = frame(&ctx, &canvas, 0.13, 1, vec![press(second, false)], true);
+    assert_eq!(tap.hit, Some(Hit::Action("launch-b".into())));
+
+    frame(&ctx, &canvas, 0.16, 1, vec![Event::PointerMoved(first)], true);
+    let (_, waiting) = frame(&ctx, &canvas, 0.18, 1, vec![press(first, true)], true);
+    assert!(!waiting.dragging);
+    assert!(waiting.repaint_after.is_some());
+    let (_, held) = frame(&ctx, &canvas, 0.44, 1, vec![], true);
+    assert!(held.dragging);
+    let (_, moved) = frame(&ctx, &canvas, 0.50, 1, vec![Event::PointerMoved(second)], true);
+    assert!(moved.dragging && moved.reorder.is_none());
+    let (_, dropped) = frame(&ctx, &canvas, 0.54, 1, vec![press(second, false)], true);
+    let order = dropped.reorder.expect("reorder should be committed on release");
+    assert_eq!((order.from.as_str(), order.to.as_str()), ("tile-a", "tile-b"));
+    assert!(dropped.hit.is_none());
+    let (_, end) = frame(&ctx, &canvas, 0.60, 2, vec![], true);
+    assert!(end.hit.is_none() && end.reorder.is_none() && !end.dragging);
 }

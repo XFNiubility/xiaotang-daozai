@@ -4,10 +4,12 @@ import json
 import sys
 import time
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from worker import Engine, Gateway, Receiver, ScopedDevice, ScopedProvider, read_request, write_reply
+from halo.polling import PollingRuntime
 from providers.base import DeviceStatus
 
 
@@ -36,6 +38,34 @@ class FakeTransport:
 
 
 class WorkerTests(unittest.TestCase):
+    def test_in6_passive_frame_only_matches_its_shared_receiver(self):
+        from providers.inphic import PIDS, MODEL_NAMES, parse_frame
+        models = PIDS[0xFA60][1]
+        sample = [0x03, 0x41, 0x40, 0x01, 0x64]
+        self.assertEqual(parse_frame(sample, models), (100, False))
+        self.assertEqual(parse_frame([3, 0x41, 0x40, 3, 73], models), (73, True))
+        self.assertIsNone(parse_frame(sample, PIDS[0xFA65][1]))
+        self.assertIsNone(parse_frame([3, 0x41, 0x40, 2, 101], models))
+        self.assertIsNone(parse_frame([3, 0x41, 0x40, 1, 85, 0], models))
+        self.assertEqual(MODEL_NAMES[0xFA60, 0x41], "英菲克 IN6")
+        self.assertEqual(parse_frame([3, 0x55, 0x40, 1, 65], models), (65, False))
+        self.assertEqual(parse_frame([3, 0x10, 0x40, 3, 7], models), (70, True))
+
+    def test_complete_provider_catalogue_can_start_worker(self):
+        with patch.dict(sys.modules, {"hid": ModuleType("hid")}):
+            from provider_registry import PROVIDERS
+            from dji_winusb import DjiWinUsbProvider
+            from sony_serial import SonySerialProvider
+
+        transport = SimpleNamespace(provider_scope=lambda _owner: nullcontext(),
+                                    transport_idle=lambda _owner: True,
+                                    cancel_owner=lambda _owner: None, close=lambda: True)
+        engine = Engine(Gateway(transport, FakeWindows()), (*PROVIDERS, DjiWinUsbProvider, SonySerialProvider))
+        try:
+            self.assertEqual(engine.poll([]), [])
+        finally:
+            self.assertTrue(engine.close())
+
     def test_requires_explicit_parent_identity(self):
         request = {"version": 1, "id": 42, "command": "poll", "receivers": [
             {"vid": FIRST.vid, "pid": FIRST.pid, "usb_instance": FIRST.instance}]}
@@ -136,6 +166,23 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(closed, [dji])
         self.assertFalse(any(value["usb_instance"] == dji.instance for value in
                              engine.project(rows, set())))
+
+    def test_only_confirmed_identity_can_be_fresh_without_a_battery_sample(self):
+        gate = Gateway(FakeTransport(), FakeWindows())
+        gate.update([FIRST])
+        engine = Engine.__new__(Engine)
+        engine.gate, engine.observed = gate, {}
+        measured = {"daozai_instance": FIRST.identity,
+                    "daozai_generation": gate.inventory[0][FIRST.identity].generation,
+                    "daozai_observed": time.monotonic()}
+        identity = DeviceStatus("zh980", "佐赫 ZH980", kind="keyboard", charging_known=False,
+                                ui_params={**measured, "daozai_identity_confirmed": True})
+        unknown = DeviceStatus("unknown", "未知键盘", kind="keyboard", charging_known=False, ui_params=measured)
+        self.assertTrue(PollingRuntime._observed(identity))
+        self.assertFalse(PollingRuntime._observed(unknown))
+        confirmed, placeholder = engine.project([identity, unknown], {"zh980", "unknown"})
+        self.assertEqual((confirmed["fresh"], confirmed["level"], confirmed["charging"]), (True, None, None))
+        self.assertFalse(placeholder["fresh"])
 
     def test_turbo_plus_limits_hid_to_the_verified_physical_interface(self):
         radio = Receiver(0x3837, 0x600A, r"USB\VID_3837&PID_600A\RADIO")

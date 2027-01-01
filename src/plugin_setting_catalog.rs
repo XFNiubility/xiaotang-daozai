@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 pub(crate) struct SettingIcon {
     pub name: &'static str,
     pub label: &'static str,
@@ -19,6 +17,7 @@ pub(crate) const ICONS: &[SettingIcon] = &[
     SettingIcon { name: "coin", label: "硬币", path: "M22 12C22 17.5 17.5 22 12 22C6.5 22 2 17.5 2 12C2 6.5 6.5 2 12 2C17.5 2 22 6.5 22 12Z M8 7L12 12L16 7 M8 12H16 M8 15H16 M12 12V18" },
     SettingIcon { name: "sun", label: "太阳", path: "M17 12C17 15 15 17 12 17C9 17 7 15 7 12C7 9 9 7 12 7C15 7 17 9 17 12Z M12 2V4 M12 20V22 M2 12H4 M20 12H22 M5 5L6 6 M18 18L19 19 M5 19L6 18 M18 6L19 5" },
     SettingIcon { name: "moon", label: "月亮", path: "M20 15C11 18 6 9 12 3C5 3 2 8 3 14C4 22 16 24 20 15Z" },
+    SettingIcon { name: "caps-lock", label: "大写锁定", path: include_str!("../assets/settings-icons/caps-lock.path") },
 ];
 
 pub(crate) fn icon_path(name: &str) -> Option<&'static str> {
@@ -44,34 +43,4 @@ pub(crate) const COLORS: &[SettingColor] = &[
 
 pub(crate) fn setting_color(name: &str) -> Option<&'static SettingColor> {
     COLORS.iter().find(|color| color.name == name)
-}
-
-pub(crate) struct TimezoneCity {
-    pub city: &'static str,
-    pub region: &'static str,
-    pub zone: &'static str,
-}
-
-pub(crate) fn timezone_cities(query: &str) -> impl Iterator<Item = &'static TimezoneCity> {
-    static CITIES: OnceLock<Vec<TimezoneCity>> = OnceLock::new();
-    let entries = CITIES.get_or_init(|| {
-        include_str!("plugin_timezone_cities.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut columns = line.split('\t');
-                Some(TimezoneCity {
-                    city: columns.next()?,
-                    region: columns.next()?,
-                    zone: columns.next()?,
-                })
-            })
-            .collect()
-    });
-    let query = query.trim().to_ascii_lowercase();
-    entries.iter().filter(move |city| {
-        city.city.contains(&query)
-            || city.region.contains(&query)
-            || city.zone.to_ascii_lowercase().contains(&query)
-    })
 }

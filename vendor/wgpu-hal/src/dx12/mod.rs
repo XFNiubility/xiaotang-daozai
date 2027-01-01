@@ -44,6 +44,8 @@ mod suballocation;
 mod types;
 mod view;
 
+pub use device::upload_buffer_stats;
+
 use std::{ffi, fmt, mem, num::NonZeroU32, ops::Deref, sync::Arc};
 
 use arrayvec::ArrayVec;
@@ -474,6 +476,7 @@ struct SwapChain {
     /// Handle is freed in [`Self::release_resources()`]
     waitable: Foundation::HANDLE,
     acquired_count: usize,
+    present_outdated: bool,
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
@@ -598,6 +601,8 @@ pub struct Device {
     render_doc: auxil::renderdoc::RenderDoc,
     null_rtv_handle: descriptor::Handle,
     mem_allocator: Mutex<suballocation::GpuAllocatorWrapper>,
+    upload_buffers: Mutex<ArrayVec<Buffer, 8>>,
+    reuse_upload_buffers: bool,
     dxc_container: Option<Arc<shader_compilation::DxcContainer>>,
     counters: Arc<wgt::HalCounters>,
 }
@@ -620,6 +625,9 @@ impl Adapter {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        for buffer in mem::take(self.upload_buffers.get_mut()) {
+            self.release_buffer(buffer);
+        }
         self.rtv_pool.lock().free_handle(self.null_rtv_handle);
         if self
             .private_caps
@@ -776,6 +784,7 @@ pub struct Buffer {
     resource: Direct3D12::ID3D12Resource,
     size: wgt::BufferAddress,
     allocation: Option<suballocation::AllocationWrapper>,
+    upload_capacity: u64,
 }
 
 unsafe impl Send for Buffer {}
@@ -1054,6 +1063,93 @@ pub struct AccelerationStructure {
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
+fn present_outdated(status: windows::core::HRESULT) -> bool {
+    matches!(
+        status,
+        Dxgi::DXGI_ERROR_ACCESS_LOST
+            | Dxgi::DXGI_ERROR_SESSION_DISCONNECTED
+            | Dxgi::DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+            | Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | Dxgi::DXGI_ERROR_RESTRICT_TO_OUTPUT_STALE
+            | Foundation::DXGI_STATUS_MODE_CHANGED
+    )
+}
+
+#[test]
+fn only_display_transitions_invalidate_the_present_surface() {
+    for status in [
+        Dxgi::DXGI_ERROR_ACCESS_LOST,
+        Dxgi::DXGI_ERROR_SESSION_DISCONNECTED,
+        Dxgi::DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+        Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        Dxgi::DXGI_ERROR_RESTRICT_TO_OUTPUT_STALE,
+        Foundation::DXGI_STATUS_MODE_CHANGED,
+    ] {
+        assert!(present_outdated(status), "{status:?}");
+    }
+    for status in [
+        Foundation::S_OK,
+        Foundation::DXGI_STATUS_OCCLUDED,
+        Foundation::E_OUTOFMEMORY,
+        Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+        Dxgi::DXGI_ERROR_DEVICE_RESET,
+        Dxgi::DXGI_ERROR_DEVICE_HUNG,
+        Dxgi::DXGI_ERROR_INVALID_CALL,
+    ] {
+        assert!(!present_outdated(status), "{status:?}");
+    }
+}
+
+#[test]
+fn remote_frame_wait_yields_only_after_a_stall() {
+    let mut waits = Vec::new();
+    let timeout = |ms| {
+        waits.push(ms);
+        Foundation::WAIT_TIMEOUT
+    };
+    assert_eq!(frame_wait(1000, timeout, || true), Foundation::WAIT_TIMEOUT);
+    assert_eq!(waits, [100]);
+    waits.clear();
+    let wait = |ms| {
+        waits.push(ms);
+        if ms == 100 {
+            Foundation::WAIT_TIMEOUT
+        } else {
+            Foundation::WAIT_OBJECT_0
+        }
+    };
+    assert_eq!(frame_wait(1000, wait, || false), Foundation::WAIT_OBJECT_0);
+    assert_eq!(waits, [100, 900]);
+    for ms in [0, 30, 100, Threading::INFINITE] {
+        let wait = |t| {
+            assert_eq!(t, ms);
+            Foundation::WAIT_TIMEOUT
+        };
+        assert_eq!(frame_wait(ms, wait, || unreachable!()), Foundation::WAIT_TIMEOUT);
+    }
+    for result in [Foundation::WAIT_OBJECT_0, Foundation::WAIT_FAILED, Foundation::WAIT_ABANDONED] {
+        assert_eq!(frame_wait(1000, |_| result, || unreachable!()), result);
+    }
+}
+
+fn frame_wait(
+    ms: u32,
+    mut wait: impl FnMut(u32) -> Foundation::WAIT_EVENT,
+    remote: impl FnOnce() -> bool,
+) -> Foundation::WAIT_EVENT {
+    // 远程显示切换时，交换链可能一直不就绪。只在实际阻塞后查询会话，
+    // 让远程窗口及时处理输入，本地和显式无限等待保留调用方的等待预算。
+    const REMOTE_LIMIT: u32 = 100;
+    if ms <= REMOTE_LIMIT || ms == Threading::INFINITE {
+        return wait(ms);
+    }
+    let first = wait(REMOTE_LIMIT);
+    if first == Foundation::WAIT_TIMEOUT && !remote() {
+        return wait(ms - REMOTE_LIMIT);
+    }
+    first
+}
+
 impl SwapChain {
     unsafe fn release_resources(mut self) -> Dxgi::IDXGISwapChain3 {
         unsafe { Foundation::HANDLE::free(&mut self.waitable) };
@@ -1068,7 +1164,12 @@ impl SwapChain {
             Some(duration) => duration.as_millis() as u32,
             None => Threading::INFINITE,
         };
-        match unsafe { Threading::WaitForSingleObject(self.waitable, timeout_ms) } {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        match frame_wait(
+            timeout_ms,
+            |ms| unsafe { Threading::WaitForSingleObject(self.waitable, ms) },
+            || unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 },
+        ) {
             Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => Err(crate::SurfaceError::Lost),
             Foundation::WAIT_OBJECT_0 => Ok(true),
             Foundation::WAIT_TIMEOUT => Ok(false),
@@ -1263,6 +1364,7 @@ impl crate::Surface for Surface {
             resources,
             waitable,
             acquired_count: 0,
+            present_outdated: false,
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
@@ -1295,7 +1397,13 @@ impl crate::Surface for Surface {
         let mut swapchain = self.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
 
-        unsafe { sc.wait(timeout) }?;
+        // present 的状态不会直接传给应用，在获取下一帧时通知宿主重配交换链。
+        if sc.present_outdated {
+            return Err(crate::SurfaceError::Outdated);
+        }
+        if !unsafe { sc.wait(timeout) }? {
+            return Ok(None);
+        }
 
         let base_index = unsafe { sc.raw.GetCurrentBackBufferIndex() } as usize;
         let index = (base_index + sc.acquired_count) % sc.resources.len();
@@ -1371,9 +1479,13 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
-            .ok()
-            .into_device_result("Present")?;
+        let status = unsafe { sc.raw.Present(interval, flags) };
+        if present_outdated(status) {
+            log::warn!("DXGI Present: {status:?}");
+            sc.present_outdated = true;
+            return Err(crate::SurfaceError::Outdated);
+        }
+        status.ok().into_device_result("Present")?;
 
         Ok(())
     }

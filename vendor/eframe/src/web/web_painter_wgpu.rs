@@ -216,7 +216,7 @@ impl WebPainter for WebPainterWgpu {
                     });
                     capture_state.update(&render_state.device, &output_frame.texture);
 
-                    &capture_state.texture
+                    capture_state.render_target(&output_frame.texture)
                 } else {
                     &output_frame.texture
                 };
@@ -268,11 +268,11 @@ impl WebPainter for WebPainterWgpu {
 
             if capture {
                 if let Some(capture_state) = &mut self.screen_capture_state {
-                    capture_buffer = Some(capture_state.copy_textures(
+                    capture_buffer = capture_state.copy_textures(
                         &render_state.device,
                         &output_frame,
                         &mut encoder,
-                    ));
+                    );
                 }
             };
 

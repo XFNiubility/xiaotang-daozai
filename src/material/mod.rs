@@ -18,6 +18,26 @@ use controls::{Controls, Registration};
 use pipeline::{Frame, Pipeline};
 
 pub const FALLBACK_ARG: &str = "--material-fallback";
+#[cfg(feature = "sdk-js")]
+pub const GLASS_LENS_ID: &str = "@daozai/glass-lens";
+#[cfg(any(feature = "sdk-js", test))]
+const GLASS_LENS_SHADER: &str = include_str!("glass_lens.wgsl");
+
+#[cfg(feature = "sdk-js")]
+pub(crate) fn glass_lens_spec(motion: bool) -> crate::sdk_spike::local::MaterialSpec<'static> {
+    let mut params = [0.0; 32];
+    params[0] = f32::from(u8::from(motion));
+    crate::sdk_spike::local::MaterialSpec {
+        id: GLASS_LENS_ID,
+        source: GLASS_LENS_SHADER,
+        controls: false,
+        stiffness: 1.0,
+        damping: 0.5,
+        shadow: Some(0.6),
+        glass_foreground: false,
+        params,
+    }
+}
 
 pub fn falling_back() -> bool {
     std::env::args_os().any(|arg| arg == FALLBACK_ARG)
@@ -55,7 +75,7 @@ pub fn report_run_failure(result: &eframe::Result<()>) -> bool {
     }
 }
 
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     crate::resources::append_log(
         &crate::model::config_dir().join("diagnostics"),
         "material",
@@ -71,6 +91,7 @@ pub struct Options {
     pub params: [f32; 32],
     pub shadow: Option<f32>,
     pub glass_foreground: bool,
+    builtin_lens: bool,
 }
 
 #[cfg(feature = "sdk-js")]
@@ -83,6 +104,7 @@ impl From<&crate::sdk_spike::local::MaterialSpec<'_>> for Options {
             params: spec.params,
             shadow: spec.shadow,
             glass_foreground: spec.glass_foreground,
+            builtin_lens: spec.id == GLASS_LENS_ID,
         }
     }
 }
@@ -96,6 +118,17 @@ impl Default for Options {
             params: [0.0; 32],
             shadow: None,
             glass_foreground: false,
+            builtin_lens: false,
+        }
+    }
+}
+
+impl Options {
+    fn repaint_delay(&self, delay: Duration) -> Duration {
+        if self.builtin_lens && self.params[0] > 0.0 {
+            delay.min(Duration::from_millis(33))
+        } else {
+            delay
         }
     }
 }
@@ -112,6 +145,7 @@ pub struct Appearance {
 pub(crate) struct Layer {
     painter: egui::Painter,
     slot: egui::layers::ShapeIdx,
+    base_slot: Option<egui::layers::ShapeIdx>,
     body: Rect,
     capture: Rect,
     radius: f32,
@@ -132,6 +166,7 @@ impl Layer {
         dock: Dock,
         artwork: Option<&(Arc<egui::ColorImage>, egui::TextureHandle)>,
         fallback: egui::Shape,
+        base_slot: Option<egui::layers::ShapeIdx>,
     ) -> Self {
         let padding = if dock.is_side() {
             egui::vec2(48.0, 64.0)
@@ -141,6 +176,7 @@ impl Layer {
         Self {
             painter: painter.clone(),
             slot: painter.add(fallback),
+            base_slot,
             body,
             capture: body.expand2(padding).intersect(canvas),
             radius,
@@ -159,6 +195,10 @@ struct Cadence {
 }
 
 impl Cadence {
+    fn draw_interval(sample: Duration, animated_overlay: bool) -> Duration {
+        if animated_overlay { sample.min(Duration::from_secs_f64(1.0 / 15.0)) } else { sample }
+    }
+
     fn interval(&mut self, now: Instant, active: bool) -> Duration {
         let last = self.last_activity.get_or_insert(now);
         if active {
@@ -178,18 +218,54 @@ impl Cadence {
     }
 }
 
+/// 只限制本次选择的自动恢复次数，不改动已保存的材质和授权。
 #[derive(Default)]
-struct Budget(u32);
+pub struct Recovery {
+    timeouts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl Recovery {
+    pub fn pause(&mut self, now: Instant) -> Option<Duration> {
+        let delay = match self.timeouts {
+            0 => Some(Duration::from_secs(10)),
+            1 => Some(Duration::from_secs(60)),
+            _ => None,
+        };
+        self.timeouts = self.timeouts.saturating_add(1);
+        self.retry_at = delay.map(|delay| now + delay);
+        delay
+    }
+
+    pub fn paused(&self, now: Instant) -> bool {
+        self.timeouts > 0 && self.retry_at.is_none_or(|at| now < at)
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> { self.retry_at }
+
+    pub fn reset(&mut self) { *self = Self::default(); }
+}
+
+#[derive(Default)]
+struct Budget {
+    slow: u32,
+    healthy: u32,
+}
 
 impl Budget {
     fn exceeded(&mut self, elapsed: Duration) -> bool {
         if elapsed > Duration::from_millis(4) {
-            self.0 += 1;
+            self.slow += 1;
+            self.healthy = 0;
         } else {
-            self.0 = 0;
+            self.slow = 0;
+            self.healthy = self.healthy.saturating_add(1);
         }
-        self.0 >= 120
+        self.tripped()
     }
+
+    fn tripped(&self) -> bool { self.slow >= 120 }
+    fn recovered(&self) -> bool { self.healthy == 120 }
 }
 
 struct Motion {
@@ -214,8 +290,8 @@ impl Motion {
             .expansion
             .replace(expansion)
             .map_or(0.0, |previous| (expansion - previous) / dt.max(0.001));
-        // 沿用 #235：取本帧速度贡献和上一帧衰减值中的较大者。
-        self.morph = (self.morph * 0.74).max((speed.abs() * 0.30).min(1.0));
+        // 以 60 Hz 时的衰减曲线为基准，同一段形变在不同刷新率上持续相同的时间。
+        self.morph = (self.morph * 0.74_f32.powf(dt * 60.0)).max((speed.abs() * 0.30).min(1.0));
         (speed, self.morph)
     }
 
@@ -289,6 +365,10 @@ impl Runtime {
         self.options = options;
     }
 
+    pub fn needs_backdrop(&self) -> bool {
+        self.pipeline.needs_backdrop
+    }
+
     pub fn capture_ready(&self) -> bool {
         self.capture_ready
     }
@@ -304,7 +384,7 @@ impl Runtime {
     }
 
     fn clear_backdrop(&mut self) {
-        self.backdrop = None;
+        if let Some(backdrop) = &mut self.backdrop { backdrop.reset_session(); }
         self.pipeline.clear_backdrop();
         self.screen = None;
         self.ready = false;
@@ -322,7 +402,8 @@ impl Runtime {
 
     /// 隐藏或锁屏期间释放桌面捕获，并在恢复后重新定位底片。
     pub fn suspend(&mut self) {
-        if self.backdrop.is_some() {
+        self.capture_ready = false;
+        if self.last_frame.is_some() {
             self.clear_backdrop();
             self.controls = Controls::default();
             self.registrations.clear();
@@ -342,6 +423,7 @@ impl Runtime {
         out: &mut FrameOut,
         time: f64,
         screen_pointer: Option<(i32, i32)>,
+        interaction_interval: Duration,
     ) -> Result<Option<Duration>, String> {
         let Some(layer) = out.material_layer.take() else {
             return Ok(None);
@@ -354,17 +436,23 @@ impl Runtime {
             return Ok(Some(Duration::from_millis(20)));
         }
         let started = Instant::now();
-        if window.ensure_material_capture_exclusion()? {
+        let was_ready = self.ready;
+        let needs_backdrop = self.needs_backdrop();
+        if needs_backdrop && window.ensure_material_capture_exclusion()? {
             // 原生样式恢复后，旧的抓屏会话可能含有岛体画面。
             self.clear_backdrop();
         }
-        self.capture_ready = true;
+        self.capture_ready = needs_backdrop;
         let ppp = ctx.pixels_per_point();
-        let Some((geometry, viewport)) =
+        let Some((geometry, viewport, canvas)) =
             Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
         else {
             self.ready = false;
-            return Ok(Some(self.cadence.interval(started, out.animating)));
+            if was_ready {
+                ctx.request_repaint();
+            }
+            let interval = self.cadence.interval(started, out.animating);
+            return Ok(Some(self.options.repaint_delay(interval)));
         };
         let [bx, by, bw, bh] = geometry.body;
         let body_pixels = Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh));
@@ -380,7 +468,7 @@ impl Runtime {
         let dt = self
             .last_frame
             .replace(started)
-            .map_or(1.0 / 60.0, |at| (started - at).as_secs_f32());
+            .map_or(interaction_interval.as_secs_f32(), |at| (started - at).as_secs_f32());
         let (speed, morph) = self.motion.sample_expansion(layer.expansion, dt);
         let moving = out.animating
             || morph > 0.01
@@ -402,19 +490,28 @@ impl Runtime {
             self.options.damping,
         );
         let interval = self.cadence.interval(started, moving || controls.animating);
+        let interval = Cadence::draw_interval(interval, self.pipeline.animated_overlay);
         let backdrop = self.backdrop.get_or_insert_with(Backdrop::default);
-        let plate = if self.screen != Some(geometry.screen)
-            || self.cadence.remaining(started, interval).is_zero()
-        {
+        let sample_due = match backdrop.retry_at() {
+            Some(at) => started >= at,
+            None => self.screen != Some(geometry.screen) || self.cadence.remaining(started, interval).is_zero(),
+        };
+        let capture_start = Instant::now();
+        let plate = if !needs_backdrop {
+            self.cadence.last_sample = Some(started);
+            None
+        } else if sample_due {
             self.cadence.last_sample = Some(started);
             self.screen = Some(geometry.screen);
-            backdrop.capture(geometry).map_err(str::to_owned)?
+            backdrop.capture(geometry, canvas).map_err(str::to_owned)?
         } else {
             backdrop.current(geometry)
         };
+        let capture_time = capture_start.elapsed();
 
         let mut light_changing = false;
-        let shape = if let Some(plate) = plate {
+        let has_plate = plate.is_some();
+        let shape = if !needs_backdrop || has_plate || self.options.builtin_lens {
             let mut frame = Frame::default();
             let [x, y, w, h] = [
                 geometry.screen.x,
@@ -433,10 +530,13 @@ impl Runtime {
                 u8::from(layer.notch.is_some()) as f32,
                 0.0,
             ];
-            frame.env = [time as f32, plate.brightness, ppp, 1.0];
+            let brightness = plate.map_or(self.motion.light, |plate| plate.brightness);
+            frame.env = [time as f32, brightness, ppp, 1.0];
             // 前景与着色器使用同一帧的明暗值，下一帧再应用平滑后的值。
             frame.motion = [speed, self.motion.light, morph, 0.0];
-            light_changing = self.motion.update_light(plate.brightness, dt);
+            if has_plate {
+                light_changing = self.motion.update_light(brightness, dt);
+            }
             if let Some((id, image)) = layer.artwork {
                 if !self.tint.is_some_and(|(known, _)| known == id) {
                     self.tint = Some((id, crate::fluid::Fluid::tint_from_image(&image)));
@@ -452,33 +552,61 @@ impl Runtime {
             for (dest, source) in frame.params.iter_mut().flatten().zip(self.options.params) {
                 *dest = source;
             }
-            Some(self.pipeline.callback(viewport, frame, plate, layer.dock)?)
+            if self.options.builtin_lens && !has_plate {
+                frame.params[0][1] = 1.0;
+            }
+            let submit_start = Instant::now();
+            let shape = self.pipeline.callback(viewport, frame, plate, layer.dock)?;
+            Some((shape, submit_start.elapsed()))
         } else {
             self.pipeline.clear_backdrop();
             None
         };
 
-        if self.budget.exceeded(started.elapsed()) {
-            return Err("材质通道连续 120 帧超过 4 ms".into());
-        }
-        self.ready = shape.is_some();
-        if let Some(shape) = shape {
-            layer.painter.set(layer.slot, shape);
-            if !self.has_drawn {
+        self.ready = !needs_backdrop || has_plate;
+        if let Some((shape, submit_time)) = shape {
+            let elapsed = started.elapsed();
+            if self.budget.exceeded(elapsed) {
+                let upload = self.pipeline.upload_time;
+                let submit = submit_time.saturating_sub(upload);
+                return Err(format!("材质通道连续 120 帧超过 4 ms，末帧 CPU 总计 {elapsed:.2?}，底片采集 {capture_time:.2?}，纹理上传 {upload:.2?}，绘制回调准备 {submit:.2?}"));
+            }
+            // 有底片时，透镜接管旧底色的位置，让边缘透明处直接接到桌面。
+            let slot = if self.options.builtin_lens && has_plate {
+                layer.base_slot.unwrap_or(layer.slot)
+            } else {
+                layer.slot
+            };
+            layer.painter.set(slot, shape);
+            if self.ready && !self.has_drawn {
                 self.has_drawn = true;
                 log(&format!(
                     "材质首帧就绪（{} × {}）",
                     geometry.screen.width, geometry.screen.height
                 ));
             }
+        } else {
+            self.budget = Budget::default();
         }
-        let delay = self.cadence.remaining(Instant::now(), interval);
-        Ok(Some(if light_changing {
-            delay.min(Duration::from_secs_f64(1.0 / 60.0))
+        // 岛体前景在本帧采样前已绘制，底片丢失或恢复后立即刷新。
+        if self.ready != was_ready {
+            ctx.request_repaint();
+        }
+        if let Some(at) = backdrop.retry_at() {
+            return Ok(Some(self.options.repaint_delay(at.saturating_duration_since(Instant::now()))));
+        }
+        let delay = self.options.repaint_delay(self.cadence.remaining(Instant::now(), interval));
+        // 控件与光照可以沿用上一张底片，在当前显示器的下一帧继续插值。
+        Ok(Some(if light_changing || controls.animating || morph > 0.01 {
+            delay.min(interaction_interval.saturating_sub(started.elapsed()))
         } else {
             delay
         }))
     }
+
+    pub fn over_budget(&self) -> bool { self.budget.tripped() }
+
+    pub fn budget_recovered(&self) -> bool { self.budget.recovered() }
 
     pub fn report_failure(error: &str) {
         log(&format!("材质已停用，退回普通绘制：{error}"));
@@ -521,6 +649,34 @@ mod tests {
     }
 
     #[test]
+    fn animated_overlay_keeps_its_normal_idle_rate_without_desktop_sampling() {
+        let start = Instant::now();
+        let mut cadence = Cadence::default();
+        let normal = cadence.interval(start, false);
+        let idle = cadence.interval(start + Duration::from_secs(120), false);
+        assert_eq!(Cadence::draw_interval(idle, true), normal);
+        assert_eq!(Cadence::draw_interval(idle, false), Duration::from_secs(1));
+        let active = cadence.interval(start + Duration::from_secs(121), true);
+        assert_eq!(Cadence::draw_interval(active, true), active);
+    }
+
+    #[test]
+    fn lens_repaint_stays_active_without_speeding_up_desktop_capture() {
+        let mut opts = Options { builtin_lens: true, ..Options::default() };
+        let start = Instant::now();
+        let mut cadence = Cadence::default();
+        cadence.interval(start, false);
+        let idle = cadence.interval(start + Duration::from_secs(120), false);
+        opts.params[0] = 1.0;
+        assert_eq!(idle, Duration::from_secs(1));
+        assert_eq!(opts.repaint_delay(idle), Duration::from_millis(33));
+        assert_eq!(opts.repaint_delay(Duration::from_secs(8)), Duration::from_millis(33));
+        assert_eq!(opts.repaint_delay(Duration::from_millis(12)), Duration::from_millis(12));
+        opts.params[0] = 0.0;
+        assert_eq!(opts.repaint_delay(idle), idle);
+    }
+
+    #[test]
     fn material_budget_only_trips_after_120_consecutive_slow_frames() {
         let slow = Duration::from_millis(5);
         let mut budget = Budget::default();
@@ -532,6 +688,39 @@ mod tests {
             assert!(!budget.exceeded(slow));
         }
         assert!(budget.exceeded(slow));
+    }
+
+    #[test]
+    fn material_timeouts_back_off_stop_and_allow_manual_recovery() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        assert!(!recovery.paused(now));
+        assert_eq!(recovery.pause(now), Some(Duration::from_secs(10)));
+        assert!(recovery.paused(now + Duration::from_secs(9)));
+        let next = now + Duration::from_secs(10);
+        assert_eq!(recovery.retry_at(), Some(next));
+        assert!(!recovery.paused(next));
+        assert_eq!(recovery.pause(next), Some(Duration::from_secs(60)));
+        let last = next + Duration::from_secs(60);
+        assert!(!recovery.paused(last));
+        assert_eq!(recovery.pause(last), None);
+        assert_eq!(recovery.retry_at(), None);
+        assert!(recovery.paused(last + Duration::from_secs(86_400)));
+        recovery.reset();
+        assert!(!recovery.paused(last));
+    }
+
+    #[test]
+    fn material_retry_requires_a_sustained_healthy_run_to_reset() {
+        let mut budget = Budget::default();
+        let fast = Duration::from_millis(4);
+        for _ in 0..119 { budget.exceeded(fast); }
+        assert!(!budget.recovered());
+        budget.exceeded(Duration::from_millis(5));
+        for _ in 0..119 { budget.exceeded(fast); }
+        assert!(!budget.recovered());
+        budget.exceeded(fast);
+        assert!(budget.recovered());
     }
 
     #[test]
@@ -559,14 +748,26 @@ mod tests {
     #[test]
     fn material_expansion_keeps_signed_speed_and_decays_morph_like_the_preview() {
         let mut motion = Motion::default();
-        assert_eq!(motion.sample_expansion(0.0, 0.125), (0.0, 0.0));
-        assert_eq!(motion.sample_expansion(0.25, 0.125), (2.0, 0.6));
-        assert_eq!(motion.sample_expansion(0.75, 0.125), (4.0, 1.0));
-        assert_eq!(motion.sample_expansion(0.5, 0.125), (-2.0, 0.74));
-        assert_eq!(motion.sample_expansion(0.5, 0.125), (0.0, 0.74 * 0.74));
+        let dt = 1.0 / 60.0;
+        assert_eq!(motion.sample_expansion(0.0, dt), (0.0, 0.0));
+        assert_eq!(motion.sample_expansion(4.0 * dt, dt), (4.0, 1.0));
+        assert_eq!(motion.sample_expansion(2.0 * dt, dt), (-2.0, 0.74));
+        assert_eq!(motion.sample_expansion(2.0 * dt, dt), (0.0, 0.74 * 0.74));
         for _ in 0..14 {
-            assert_eq!(motion.sample_expansion(0.5, 0.125).0, 0.0);
+            assert_eq!(motion.sample_expansion(2.0 * dt, dt).0, 0.0);
         }
         assert!(motion.morph < 0.01);
+    }
+
+    #[test]
+    fn material_morph_lasts_the_same_time_at_60_and_144_hz() {
+        let remaining = |hz: u32| {
+            let mut motion = Motion { morph: 1.0, ..Default::default() };
+            for _ in 0..hz / 12 {
+                motion.sample_expansion(0.0, 1.0 / hz as f32);
+            }
+            motion.morph
+        };
+        assert!((remaining(60) - remaining(144)).abs() < 0.00001);
     }
 }

@@ -1,28 +1,51 @@
 //! 蓝牙设备连接与多来源电量监控。
 mod state;
-pub use state::{Device,DeviceKind,BatterySource,BatteryReading,FRESH_FOR};
+#[cfg(feature="sdk-js")]
+pub(crate) mod plugin;
+pub use state::{AirPodsBattery,Device,DeviceKind,BatterySource,BatteryReading,FRESH_FOR};
 
 mod bas;
+#[cfg(any(windows,test))]
+mod airpods;
 pub mod compat;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod receivers;
 #[cfg(windows)]
+pub(crate) use receivers::Candidate;
+#[cfg(windows)]
+pub(crate) const MATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+// 本体 USB 和增强组件共用扫描节奏，截止后不再为这次适配发起查询。
+#[cfg(windows)]
+fn match_retry(start: std::time::Instant, now: std::time::Instant) -> Option<std::time::Instant> {
+    use std::time::Duration;
+    let last = start + MATCH_WINDOW - Duration::from_millis(600);
+    (now + Duration::from_secs(1) <= last).then(|| (now + Duration::from_secs(3)).min(last))
+}
+#[cfg(windows)]
 pub(crate) mod halo_component;
 #[cfg(windows)]
 mod halo_worker;
 #[cfg(windows)]
 mod usb_battery;
+#[cfg(all(windows, test))]
+pub(crate) use usb_battery::native_receiver_fixture;
 #[cfg(windows)]
 mod usb_battery_protocols;
 #[cfg(windows)]
 mod usb_hid;
+#[cfg(windows)]
+mod xbox;
+pub(crate) use state::XboxBattery;
 
 /// 识别顺序：具体型号词 → 通用名称词 → 蓝牙类别码 → 兜底名称词。
 /// 短词（pen、mic、band…）按整词匹配，避免 OpenRun 里的 pen 被认成触控笔。
 fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
     use DeviceKind::*;
+    if class.is_some_and(|class| if classic { (class >> 8) & 0x1f == 2 } else { class >> 6 == 1 }) {
+        return Phone;
+    }
     let name = name.to_lowercase();
     let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let word = |w: &str| words.contains(&w);
@@ -54,7 +77,6 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
             let minor = (class >> 2) & 0x3f;
             match (class >> 8) & 0x1f {
                 1 if minor == 7 => return Tablet,
-                2 => return Phone,
                 4 => return match minor { 4 => Mic, 5 | 7 | 10 => Speaker, _ => Headphones },
                 5 => return match ((class >> 6) & 3, (class >> 2) & 0xf) {
                     (1 | 3, _) => Keyboard, (2, _) => Mouse,
@@ -73,7 +95,6 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
                 (15, 5 | 7) => return Pen,
                 (15, 9) => return Trackpad,
                 (15, 10) => return Presenter,
-                (1, _) => return Phone,
                 (2, 7) => return Tablet,
                 (3, _) => return Watch,
                 (6, _) => return Remote,
@@ -86,7 +107,26 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
             }
         }
     }
-    if ["headphone", "headset", "耳机"].iter().any(|s| name.contains(s)) { Headphones } else { Other }
+    if any(&["headphone", "headset", "耳机"]) { return Headphones; }
+    // 手机互联端点可能没有蓝牙类别，例如 Windows 只上报「Xiaomi 15」或「一加 Ace 6T」。
+    let xiaomi_phone = matches!(words.as_slice(),
+        ["xiaomi" | "小米", model] | ["xiaomi" | "小米", model, "pro" | "ultra" | "lite"]
+            if model.len() == 2 && model.bytes().all(|byte| byte.is_ascii_digit()));
+    let oneplus_phone = name.strip_prefix("一加").or_else(|| name.strip_prefix("oneplus")).is_some_and(|tail| {
+        // 互联端点可能省略品牌、Ace 和型号之间的空格。只接受完整机型，避免吞掉同品牌配件。
+        let tail = tail.trim_start_matches([' ', '-', '_']);
+        let model = tail.strip_prefix("ace").unwrap_or(tail);
+        let mut parts = model.split([' ', '-', '_']).filter(|s| !s.is_empty());
+        let Some(number) = parts.next() else { return false };
+        let digits = number.strip_suffix(['t', 'r', 's', 'v']).unwrap_or(number);
+        matches!(digits.len(), 1..=2) && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && matches!(parts.next(), None | Some("pro" | "ultra" | "turbo")) && parts.next().is_none()
+    });
+    if xiaomi_phone || oneplus_phone || name.contains("iphone") || name.contains("手机") || word("smartphone") {
+        Phone
+    } else {
+        Other
+    }
 }
 
 
@@ -94,19 +134,32 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
 pub struct Service {
     pub rx: std::sync::mpsc::Receiver<Vec<Device>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    airpods_active: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+#[cfg(windows)]
+impl Service {
+    pub fn set_airpods_active(&self, active:bool) {
+        if let Some(flag)=&self.airpods_active {flag.store(active,std::sync::atomic::Ordering::Relaxed);}
+    }
 }
 impl Drop for Service {
     fn drop(&mut self) {self.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
 }
-pub fn spawn()->Service {
+pub fn spawn(store:compat::Store)->Service {
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)] {
         let stopped=stop.clone();
-        let _=std::thread::Builder::new().name("daozai-bluetooth".into()).spawn(move||windows::run(tx,stopped));
+        let airpods_active=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active=airpods_active.clone();
+        let _=std::thread::Builder::new().name("daozai-bluetooth".into()).spawn(move||windows::run(tx,stopped,store,active));
+        Service{rx,stop,airpods_active:Some(airpods_active)}
     }
-    #[cfg(not(windows))] let _=tx;
-    Service{rx,stop}
+    #[cfg(not(windows))] {
+        let _=(tx,store);
+        Service{rx,stop}
+    }
 }
 
 #[cfg(windows)]
@@ -115,7 +168,7 @@ pub fn spawn_receivers(store:compat::Store,wake:impl Fn()+Send+'static)->Service
     let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped=stop.clone();
     let _=std::thread::Builder::new().name("daozai-usb-receivers".into()).spawn(move||receivers::run(tx,stopped,store,wake));
-    Service{rx,stop}
+    Service{rx,stop,airpods_active:None}
 }
 #[cfg(test)]
 mod tests {
@@ -128,6 +181,29 @@ mod tests {
         assert_eq!(device_kind("耳机", true, Some(0x0404)), DeviceKind::Headphones);
         assert_eq!(device_kind("AirPods", true, None), DeviceKind::EarbudsStem);
         assert_eq!(device_kind("未知设备", false, None), DeviceKind::Other);
+    }
+
+    #[test]
+    fn identifies_phones_without_misclassifying_peripherals_from_the_same_brand() {
+        for name in [
+            "Xiaomi 15", "Xiaomi 15 Ultra", "小米 15",
+            "一加 Ace 6T", "一加Ace 6T", "一加 Ace6T", "一加Ace6T", "一加 Ace 5 Pro", "一加 13",
+            "OnePlus Ace 6T", "OnePlus Ace6T", "OnePlusAce6T", "OnePlus 13R",
+            "我的iPhone", "我的手机",
+        ] {
+            assert_eq!(device_kind(name, false, None), DeviceKind::Phone, "{name}");
+        }
+        assert_eq!(device_kind("Xiaomi Buds 5", false, None), DeviceKind::Earbuds);
+        assert_eq!(device_kind("Xiaomi Wireless Mouse", false, None), DeviceKind::Mouse);
+        assert_eq!(device_kind("OnePlus Buds Pro 3", false, None), DeviceKind::Earbuds);
+        assert_eq!(device_kind("OnePlus Watch 2", false, None), DeviceKind::Watch);
+        assert_eq!(device_kind("一加平板 Pro", false, None), DeviceKind::Tablet);
+        assert_eq!(device_kind("OnePlus Pad 2", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("OnePlus Stylo 2", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("一加13 Pad", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("OnePlus Ace 6T Audio", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("已改名的鼠标", true, Some(2 << 8)), DeviceKind::Phone);
+        assert_eq!(device_kind("已改名的键盘", false, Some(1 << 6)), DeviceKind::Phone);
     }
 
     #[test]

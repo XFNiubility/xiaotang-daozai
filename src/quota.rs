@@ -1,6 +1,6 @@
 //! Agent 额度。配置只保存登录引用，独立授权由系统安全保存。
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
+use std::{borrow::Cow, collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
 use base64::Engine;
 #[path="grok_quota.rs"]
 pub(crate) mod grok;
@@ -31,7 +31,7 @@ pub struct Discovery {pub added:usize,pub notes:Vec<String>}
 pub(crate) const ZCODE_RECONNECT:&str="请用 GLM Coding Plan 套餐 Key 重新连接。ZCode 体验额度可在官方客户端查看。";
 impl Discovery {
     pub fn message(&self)->String{
-        let mut text=if self.added>0{format!("新增 {} 个账号",self.added)}else{"未发现新的本机账号".into()};
+        let mut text=if self.added>0{crate::tr!("新增 {} 个账号", "Added {} accounts";self.added)}else{crate::tr!("未发现新的本机账号", "No new local accounts found").into()};
         if !self.notes.is_empty(){text.push_str("；");text.push_str(&self.notes.join("；"));}text
     }
 }
@@ -41,6 +41,14 @@ pub enum Provider { #[default] Codex, Claude, Kimi, GrokBot, Gemini, ZCode, Work
 impl Provider {
     pub const ALL: [Self; 19] = [Self::Codex, Self::Claude, Self::Kimi, Self::GrokBot, Self::Gemini, Self::ZCode, Self::WorkBuddy, Self::DeepSeek, Self::OpenCodeGo, Self::MiniMax, Self::Glm, Self::NewApi, Self::OneApi, Self::Sub2Api, Self::Kiro, Self::Doubao, Self::RelayGeneral, Self::RelayCustom, Self::Antigravity];
     pub fn name(self) -> &'static str { match self {Self::Codex=>"Codex",Self::Claude=>"Claude",Self::Kimi=>"Kimi",Self::GrokBot=>"Grok Bot",Self::Gemini=>"Gemini",Self::ZCode=>"ZCode",Self::WorkBuddy=>"WorkBuddy",Self::DeepSeek=>"DeepSeek",Self::OpenCodeGo=>"OpenCode Go",Self::MiniMax=>"MiniMax",Self::Glm=>"GLM",Self::NewApi=>"New API",Self::OneApi=>"One API",Self::Sub2Api=>"Sub2API",Self::Kiro=>"Kiro",Self::Doubao=>"豆包",Self::RelayGeneral=>"通用余额",Self::RelayCustom=>"自定义查询",Self::Antigravity=>"Antigravity"} }
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Doubao => crate::tr!("豆包", "Doubao"),
+            Self::RelayGeneral => crate::tr!("通用余额", "General balance"),
+            Self::RelayCustom => crate::tr!("自定义查询", "Custom query"),
+            _ => self.name(),
+        }
+    }
     pub fn api_key(self)->bool{matches!(self,Self::OpenCodeGo|Self::MiniMax|Self::Glm)||self.relay()}
     pub fn relay(self)->bool{matches!(self,Self::NewApi|Self::OneApi|Self::Sub2Api|Self::RelayGeneral|Self::RelayCustom)}
     pub fn balance(self)->bool{matches!(self,Self::WorkBuddy|Self::DeepSeek)||self.relay()}
@@ -51,7 +59,7 @@ pub enum Accent { #[default] Brand, Violet, Orange, Blue, Cyan, Pink, Gold, Gree
 impl Accent {
     pub const ALL:[Self;8]=[Self::Brand,Self::Violet,Self::Orange,Self::Blue,Self::Cyan,Self::Pink,Self::Gold,Self::Green];
     pub fn key(self)->&'static str{match self{Self::Brand=>"brand",Self::Violet=>"violet",Self::Orange=>"orange",Self::Blue=>"blue",Self::Cyan=>"cyan",Self::Pink=>"pink",Self::Gold=>"gold",Self::Green=>"green"}}
-    pub fn label(self)->&'static str{match self{Self::Brand=>"跟随厂商",Self::Violet=>"蓝紫",Self::Orange=>"暖橙",Self::Blue=>"湛蓝",Self::Cyan=>"青蓝",Self::Pink=>"玫红",Self::Gold=>"金黄",Self::Green=>"翠绿"}}
+    pub fn label(self)->&'static str{match self{Self::Brand=>crate::tr!("跟随厂商", "Service color"),Self::Violet=>crate::tr!("蓝紫", "Violet"),Self::Orange=>crate::tr!("暖橙", "Orange"),Self::Blue=>crate::tr!("湛蓝", "Blue"),Self::Cyan=>crate::tr!("青蓝", "Cyan"),Self::Pink=>crate::tr!("玫红", "Pink"),Self::Gold=>crate::tr!("金黄", "Gold"),Self::Green=>crate::tr!("翠绿", "Green")}}
     fn parse(key:&str)->Self{Self::ALL.into_iter().find(|c|c.key()==key).unwrap_or_default()}
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,10 +75,11 @@ pub(crate) enum RelayIcon {
     Link,
     Arrows,
     Box,
+    Blossom,
 }
 impl RelayIcon {
-    pub(crate) const ALL: [Self; 7] = [
-        Self::Key, Self::Layers, Self::Plane, Self::Bolt, Self::Link, Self::Arrows, Self::Box,
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Key, Self::Layers, Self::Plane, Self::Bolt, Self::Link, Self::Arrows, Self::Box, Self::Blossom,
     ];
 
     pub(crate) fn key(self) -> &'static str {
@@ -82,25 +91,27 @@ impl RelayIcon {
             Self::Link => "link",
             Self::Arrows => "arrows",
             Self::Box => "box",
+            Self::Blossom => "blossom",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Key => "默认钥匙",
-            Self::Layers => "叠层",
-            Self::Plane => "纸飞机",
-            Self::Bolt => "闪电",
-            Self::Link => "连接",
-            Self::Arrows => "双向箭头",
-            Self::Box => "方盒",
+            Self::Key => crate::tr!("默认钥匙", "Default key"),
+            Self::Layers => crate::tr!("叠层", "Layers"),
+            Self::Plane => crate::tr!("纸飞机", "Paper plane"),
+            Self::Bolt => crate::tr!("闪电", "Lightning"),
+            Self::Link => crate::tr!("连接", "Link"),
+            Self::Arrows => crate::tr!("双向箭头", "Two arrows"),
+            Self::Box => crate::tr!("方盒", "Box"),
+            Self::Blossom => crate::tr!("樱花", "Cherry blossom"),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Config {pub enabled:bool, pub compact:bool, pub selected:String, pub accounts:Vec<Account>, pub colors:HashMap<String,Accent>, pub(crate) relay_icons:HashMap<String,RelayIcon>}
-impl Default for Config {fn default()->Self {Self{enabled:true,compact:true,selected:String::new(),accounts:vec![],colors:HashMap::new(),relay_icons:HashMap::new()}}}
+pub struct Config {pub enabled:bool, pub compact:bool, pub balance_decimals:Option<u8>, pub opencode_month_first:bool, pub manual_order:bool, pub selected:String, pub accounts:Vec<Account>, pub colors:HashMap<String,Accent>, pub(crate) relay_icons:HashMap<String,RelayIcon>}
+impl Default for Config {fn default()->Self {Self{enabled:true,compact:true,balance_decimals:None,opencode_month_first:false,manual_order:false,selected:String::new(),accounts:vec![],colors:HashMap::new(),relay_icons:HashMap::new()}}}
 impl Config {
     pub fn load()->Self {
         let path=crate::model::config_dir().join("ai-quota.json");
@@ -117,12 +128,21 @@ impl Config {
             let icon=RelayIcon::ALL.into_iter().find(|icon|icon.key()==key && *icon!=RelayIcon::Key)?;
             Some((a.id.clone(),icon))
         }).collect();
-        Self{enabled:v["enabled"].as_bool().unwrap_or(true),compact:v["compact"].as_bool().unwrap_or(true),selected:v["selected"].as_str().unwrap_or_default().into(),accounts,colors,relay_icons}
+        Self{enabled:v["enabled"].as_bool().unwrap_or(true),compact:v["compact"].as_bool().unwrap_or(true),balance_decimals:v["balance_decimals"].as_u64().filter(|n|*n<=4).map(|n|n as u8),opencode_month_first:v["opencode_month_first"].as_bool().unwrap_or(false),manual_order:v["manual_order"].as_bool().unwrap_or(false),selected:v["selected"].as_str().unwrap_or_default().into(),accounts,colors,relay_icons}
     }
     fn json(&self)->Value {
         let colors:serde_json::Map<String,Value>=self.colors.iter().map(|(id,color)|(id.clone(),json!(color.key()))).collect();
         let relay_icons:serde_json::Map<String,Value>=self.relay_icons.iter().map(|(id,icon)|(id.clone(),json!(icon.key()))).collect();
-        json!({"enabled":self.enabled,"compact":self.compact,"selected":self.selected,"colors":colors,"relay_icons":relay_icons,"accounts":self.accounts.iter().map(|a|json!({"id":a.id,"provider":a.provider.name(),"alias":a.alias,"source":a.source,"slot":a.slot,"enabled":a.enabled,"pinned":a.pinned})).collect::<Vec<_>>()})
+        json!({"enabled":self.enabled,"compact":self.compact,"balance_decimals":self.balance_decimals,"opencode_month_first":self.opencode_month_first,"manual_order":self.manual_order,"selected":self.selected,"colors":colors,"relay_icons":relay_icons,"accounts":self.accounts.iter().map(|a|json!({"id":a.id,"provider":a.provider.name(),"alias":a.alias,"source":a.source,"slot":a.slot,"enabled":a.enabled,"pinned":a.pinned})).collect::<Vec<_>>()})
+    }
+    pub(crate) fn pinned_rings<'a>(&self,provider:Provider,snapshot:&'a Snapshot)->Vec<&'a Window> {
+        if provider==Provider::OpenCodeGo && self.opencode_month_first {
+            if let Some(month)=snapshot.windows.iter().find(|w|w.label=="本月") {
+                let inner=snapshot.windows.iter().filter(|w|w.label!="本月").min_by_key(|w|w.label!="本周");
+                return std::iter::once(month).chain(inner).collect();
+            }
+        }
+        snapshot.rings()
     }
     pub(crate) fn relay_icon(&self, account:&Account)->RelayIcon {
         if account.provider.relay() {self.relay_icons.get(&account.id).copied().unwrap_or_default()}
@@ -277,10 +297,18 @@ impl Config {
     pub fn selected_index(&self)->Option<usize>{self.accounts.iter().position(|a|a.id==self.selected && a.enabled).or_else(||self.accounts.iter().position(|a|a.enabled))}
     pub fn move_account(&mut self,from:&str,to:&str){
         if let (Some(source),Some(target))=(self.accounts.iter().position(|a|a.id==from),self.accounts.iter().position(|a|a.id==to)){
+            if source==target{return;}
             let account=self.accounts.remove(source);self.accounts.insert(target,account);
+            self.manual_order=true;
         }
     }
-    pub fn ordered_indices(&self,pinned:bool)->Vec<usize>{let mut indices:Vec<_>=self.accounts.iter().enumerate().filter_map(|(i,a)|(a.enabled && (!pinned||a.pinned)).then_some(i)).collect();indices.sort_by_key(|i|match self.accounts[*i].provider{Provider::WorkBuddy=>1,Provider::DeepSeek=>2,_=>0});indices}
+    pub fn ordered_indices(&self,pinned:bool)->Vec<usize>{
+        let mut indices:Vec<_>=self.accounts.iter().enumerate().filter_map(|(i,a)|(a.enabled && (!pinned||a.pinned)).then_some(i)).collect();
+        if !self.manual_order {
+            indices.sort_by_key(|i|match self.accounts[*i].provider{Provider::WorkBuddy=>1,Provider::DeepSeek=>2,_=>0});
+        }
+        indices
+    }
     pub fn pinned_indices(&self)->Vec<usize>{self.ordered_indices(true)}
     pub fn reconnect_deepseek(&mut self,id:&str,slot:String,alias:String)->Result<String,String>{
         if self.accounts.iter().any(|a|a.id!=id&&a.provider==Provider::DeepSeek&&a.slot.as_deref()==Some(&slot)){return Err("这把 API Key 已连接到另一个账号".into());}
@@ -310,12 +338,66 @@ impl Amount {
 }
 fn number_text(v:f64)->String{let digits=if v<1.0{2}else{1};let factor=10f64.powi(digits);let rounded=(v*factor).round()/factor;if rounded>=1000.0||rounded.fract()==0.0{format!("{rounded:.0}")}else{format!("{rounded:.digits$}",digits=digits as usize)}}
 impl Window {
+    pub(crate) fn display_label(&self)->Cow<'_,str> {display_label(&self.label)}
     /// 剩余量的书面写法：数值型额度给出“剩余 / 总额”，其余给出百分比。
     pub fn value_text(&self)->String{self.amount.as_ref().map(Amount::full).unwrap_or_else(||{
         if self.remaining>0.0 && self.remaining<1.0{"<1%".into()}else{format!("{:.0}%",self.remaining)}
     })}
     /// 一句话额度摘要，用于小岛提示与设置页。
-    pub fn summary(&self)->String{format!("{}剩余 {}",self.label,self.value_text())}
+    pub fn summary(&self)->String{crate::tr!("{}剩余 {}", "{} · {} left";self.display_label(),self.value_text())}
+}
+
+/// 翻译内置周期和额度标签，保留缓存及服务返回的名称。
+pub(crate) fn display_label(label:&str)->Cow<'_,str>{
+    if !crate::locale::is_english() {return label.into();}
+    let (prefix,title)=label.rsplit_once(" · ").unwrap_or(("",label));
+    let prefix=match prefix {"活动"=>"Event","额外额度"=>"Additional",prefix=>prefix};
+    let english=match title {
+        "今日" | "今天"=>"Today",
+        "每周" | "本周"=>"Weekly",
+        "每月" | "本月"=>"Monthly",
+        "滚动"=>"Rolling",
+        "订阅额度"=>"Plan quota",
+        "额度周期"=>"Quota period",
+        "当前周期"=>"Current period",
+        "本月总额度"=>"Monthly total",
+        "本月编程"=>"Monthly coding",
+        "月度额度"=>"Monthly quota",
+        "共享周额度"=>"Shared weekly quota",
+        "活动额度"=>"Event quota",
+        "其他额度"=>"Other quota",
+        "额外额度"=>"Additional quota",
+        "可用点数"=>"Available credits",
+        "试用额度"=>"Trial credits",
+        "赠送 / 加购额度"=>"Bonus / purchased credits",
+        "超额上限余量"=>"Overage left",
+        "工具调用" | "工具额度"=>"Tool quota",
+        "账户余额"=>"Account balance",
+        "余额"=>"Balance",
+        "剩余额度"=>"Remaining quota",
+        "令牌额度"=>"Token quota",
+        "计费额度"=>"Billing quota",
+        "总额度"=>"Total quota",
+        _=>{
+            for (suffix,unit) in [(" 小时","h"),(" 分钟","m"),(" 天","d")] {
+                if let Some(stem)=title.strip_suffix(suffix) {
+                    let number=stem.rsplit_once(' ').map_or(stem,|(_,n)|n);
+                    if number.parse::<u64>().is_ok(){
+                        return if prefix.is_empty(){format!("{stem}{unit}").into()}
+                        else{format!("{prefix} · {stem}{unit}").into()};
+                    }
+                }
+            }
+            for (suffix,english) in [(" 本周"," Weekly"),(" 每周"," Weekly")] {
+                if let Some(name)=title.strip_suffix(suffix) {
+                    return if prefix.is_empty(){format!("{name}{english}").into()}
+                    else{format!("{prefix} · {name}{english}").into()};
+                }
+            }
+            return label.into();
+        }
+    };
+    if prefix.is_empty(){english.into()}else{format!("{prefix} · {english}").into()}
 }
 #[derive(Clone, Debug, Default)]
 #[derive(serde::Serialize,serde::Deserialize)]
@@ -340,12 +422,24 @@ impl Account {
 impl Snapshot {
     pub(crate) fn antigravity_windows(&self) -> Vec<&Window> {
         let mut all: Vec<_> = self.windows.iter().chain(&self.extra).collect();
-        all.sort_by(|a,b| a.remaining.total_cmp(&b.remaining)
+        // 常驻双环优先保留 Gemini 的两个周期，其他额度仍按紧迫程度排列。
+        let priority=|w:&Window|match (w.label.starts_with("Gemini "),w.seconds) {
+            (true,Some(18000))=>0,
+            (true,Some(604800))=>1,
+            _=>2,
+        };
+        all.sort_by(|a,b| priority(a).cmp(&priority(b))
+            .then_with(|| a.remaining.total_cmp(&b.remaining))
             .then_with(|| a.seconds.unwrap_or(i64::MAX).cmp(&b.seconds.unwrap_or(i64::MAX))));
         all
     }
     pub fn rings(&self)->Vec<&Window>{
         if self.antigravity.is_some(){return self.antigravity_windows().into_iter().take(2).collect();}
+        if self.sub2api_periods(){
+            // 双环优先显示 5 小时和每周，只有一个周期时总额不占另一环。
+            return [18000,604800,86400].into_iter().filter_map(|seconds|
+                self.windows.iter().find(|w|w.seconds==Some(seconds))).take(2).collect();
+        }
         let mut all:Vec<_>=self.windows.iter().collect();all.sort_by_key(|w|w.seconds.unwrap_or(i64::MAX));all.truncate(2);all
     }
 }
@@ -691,6 +785,39 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
     }
 
     #[test]
+    fn opencode_pinned_month_preference_is_opt_in_and_persists() {
+        let config=Config::from_json(&json!({"opencode_month_first":true}));
+        assert_eq!(config.json()["opencode_month_first"],true);
+        assert_eq!(Config::from_json(&config.json()),config);
+        assert_eq!(Config::from_json(&json!({"opencode_month_first":"true"})),Config::default());
+        let go=Provider::OpenCodeGo;
+        let mut snapshot=plans::parse(plans::PlanProvider::OpenCodeGo,&json!({"usage":{
+            "rolling":{"percent":5},"weekly":{"percent":15},"monthly":{"percent":77}
+        }})).unwrap();
+        let values=|c:&Config,p,s:&Snapshot|c.pinned_rings(p,s).iter().map(|w|w.remaining).collect::<Vec<_>>();
+        assert_eq!(values(&Config::default(),go,&snapshot),[95.0,85.0]);
+        assert_eq!(values(&config,go,&snapshot),[23.0,85.0]);
+        assert_eq!(values(&config,Provider::Codex,&snapshot),[95.0,85.0]);
+        snapshot.windows.remove(1);
+        assert_eq!(values(&config,go,&snapshot),[23.0,95.0]);
+        snapshot.windows.pop();
+        assert_eq!(values(&config,go,&snapshot),[95.0]);
+    }
+
+    #[test]
+    fn pinned_balance_decimals_round_trip_and_preserve_legacy_precision(){
+        for digits in 0..=4 {
+            let config=Config::from_json(&json!({"balance_decimals":digits}));
+            assert_eq!(config.json()["balance_decimals"],digits);
+            assert_eq!(Config::from_json(&config.json()),config);
+        }
+        for value in [json!({}),json!({"balance_decimals":-1}),json!({"balance_decimals":256})] {
+            assert_eq!(Config::from_json(&value),Config::default());
+            assert!(Config::from_json(&value).balance_decimals.is_none());
+        }
+    }
+
+    #[test]
     fn claude_local_config_ignores_retired_reset_fields(){
         let current=json!({"enabled":true,"compact":false,"selected":"desktop","colors":{"desktop":"blue"},"accounts":[{"id":"desktop","provider":"Claude","alias":"离线账号","source":"fixture/config.json","slot":"first","enabled":true,"pinned":true}]});
         let mut legacy=current.clone();legacy["manual_resets"]=json!({"desktop":{"source":"fixture/config.json","slot":"first","five_hour":1000,"seven_day":2000}});
@@ -808,6 +935,23 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
         assert_eq!(c.reconnect_deepseek(&id,"new".into(),"工作".into()).unwrap(),id);assert_eq!(c.accounts.len(),1);assert_eq!(c.accounts[0].slot.as_deref(),Some("new"));assert!(!c.accounts[0].pinned);assert!(!c.accounts[0].enabled);assert_eq!(c.colors[&id],Accent::Gold);
         c.connect_deepseek("other".into(),"个人".into());assert!(c.reconnect_deepseek(&id,"other".into(),"工作".into()).is_err());assert_eq!(c.accounts[0].slot.as_deref(),Some("new"));
     }
+    #[test] fn manual_quota_order_survives_provider_grouping_and_reload(){
+        let mut c=Config::default();
+        for (id,provider) in [("a",Provider::Codex),("b",Provider::WorkBuddy),("c",Provider::DeepSeek),("d",Provider::Claude)]{
+            c.accounts.push(Account{id:id.into(),provider,alias:id.into(),source:PathBuf::new(),slot:None,enabled:true,pinned:true});
+        }
+        c.move_account("b","b");
+        assert_eq!(c.pinned_indices(),[0,3,1,2],"没有真正移动时保留原来的分组");
+        c.move_account("c","a");
+        let mut loaded=Config::from_json(&c.json());
+        let names=|c:&Config,pinned| c.ordered_indices(pinned).iter().map(|&i|c.accounts[i].id.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&loaded,true),["c","a","b","d"]);
+        assert_eq!(names(&loaded,false),["c","a","b","d"]);
+        loaded.accounts[1].enabled=false;
+        loaded.accounts[2].pinned=false;
+        assert_eq!(names(&loaded,true),["c","d"]);
+        assert_eq!(names(&loaded,false),["c","b","d"]);
+    }
     #[test] fn deepseek_stays_last_and_visible_with_overflow(){
         let mut c=Config::default();c.connect_deepseek("key-reference".into(),"余额".into());
         for n in 0..5{c.accounts.push(Account{id:format!("c{n}"),provider:Provider::Codex,alias:String::new(),source:PathBuf::new(),slot:None,enabled:true,pinned:true});}
@@ -825,6 +969,20 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
         assert!(parse(Provider::Kimi,&json!({})).unwrap_err().contains("已登录"));
     }
     #[test] fn claude_null_window_and_kimi_string_numbers(){let c=parse(Provider::Claude,&json!({"five_hour":null,"seven_day":{"utilization":60,"resets_at":"2030-01-01T12:00:00Z"}})).unwrap();assert_eq!(c.rings().len(),1);assert!(c.windows[0].reset.is_some());let k=parse(Provider::Kimi,&json!({"usage":{"limit":"100","remaining":"70"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"20","used":"5"}}]})).unwrap();assert_eq!(k.rings().len(),2);assert_eq!(k.rings()[0].remaining,75.0);}
+    #[test]
+    fn antigravity_rings_prefer_gemini_but_keep_other_pools_available() {
+        let window=|label:&str,seconds,remaining|Window{label:label.into(),seconds:Some(seconds),remaining,reset:None,amount:None};
+        let mut snapshot=Snapshot{
+            windows:vec![window("Claude/GPT 本周",604800,5.0),window("Claude/GPT 5 小时",18000,8.0)],
+            extra:vec![window("Gemini 本周",604800,60.0),window("Gemini 5 小时",18000,95.0)],
+            antigravity:Some(antigravity::Details::default()),..Default::default()
+        };
+        let ring_values=|s:&Snapshot|s.rings().iter().map(|w|w.remaining).collect::<Vec<_>>();
+        assert_eq!(ring_values(&snapshot),[95.0,60.0]);
+        assert_eq!(snapshot.antigravity_windows().len(),4);
+        snapshot.extra.clear();
+        assert_eq!(ring_values(&snapshot),[5.0,8.0]);
+    }
     #[test]
     fn relay_icon_preferences_are_per_account_and_compatible_with_old_config() {
         let legacy=json!({"accounts":[

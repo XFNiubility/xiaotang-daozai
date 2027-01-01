@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use super::market_state::MarketStatus;
+use super::market_state::{MarketStatus, MarketView};
 use super::*;
 use crate::{
     extras::{
@@ -14,6 +14,15 @@ use eframe::egui::{self, Color32};
 #[cfg(windows)]
 use std::sync::Arc;
 
+#[cfg(windows)]
+#[path = "first_use_ui.rs"]
+mod first_use_ui;
+#[cfg(windows)]
+#[path = "upgrade_ui.rs"]
+mod upgrade_ui;
+#[cfg(windows)]
+#[path = "market_browse_model.rs"]
+mod market_browse_model;
 #[cfg(windows)]
 #[path = "market_browse_ui.rs"]
 mod market_browse_ui;
@@ -34,6 +43,7 @@ pub(crate) enum SettingsNavigation {
     Tab(usize),
     Plugin(String),
     OpenStatus(String),
+    Mail,
 }
 
 const COVERS: &str = "settings-plugin-covers";
@@ -42,17 +52,296 @@ type CoverCache = std::collections::VecDeque<(egui::Id, Option<egui::TextureHand
 #[cfg(windows)]
 #[derive(Clone)]
 struct SourceDialog {
+    import:import_once::Preview,
+    model: Option<String>,
+    login: Option<source_https::accounts::DeviceLogin>,
     plugin: String,
     url: String,
-    secret: String,
+    private_ip: String,
+    network: Option<source_https::Network>,
+    loopback_paths: Vec<source_write::WriteSource>,
+    loopback_bearer: bool,
+    loopback_token: String,
+    provider: Option<native_source::Provider>,
+    choice: native_source::Choice,
+    show_pinned: bool,
+    secrets: BTreeMap<String, SecretInput>,
     error: String,
+    result: Option<&'static str>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct SecretInput {
+    value: String,
+    stored: bool,
+    clear: bool,
+}
+
+#[cfg(windows)]
+impl SourceDialog {
+    fn load_secrets(&mut self, authorized: bool) {
+        self.secrets.clear();
+        for (slot, _) in self.network.iter().flat_map(source_https::Network::credential_slots) {
+            let mut input = SecretInput::default();
+            if authorized {
+                match source_https::load_secret(&source_https::secret_key(&self.plugin, slot)) {
+                    Ok(value) => input.stored = value.is_some(),
+                    Err(error) => self.error = error.to_string(),
+                }
+            }
+            self.secrets.insert(slot.to_owned(), input);
+        }
+    }
+
+    fn translation_ui(&mut self,ui:&mut egui::Ui)->bool {
+        use source_https::accounts::TRANSLATION;
+        let Some(model)=self.model.as_mut() else{return true};
+        ui.label(crate::tr!("选择你已有密钥的翻译服务","Choose the service for your API key"));
+        ui.horizontal_wrapped(|ui|{
+            for (name,url,default,_) in TRANSLATION {
+                if ui.selectable_label(self.url==url,name).clicked(){
+                    self.url=url.into();
+                    *model=default.into();
+                }
+            }
+            if ui.selectable_label(!self.url.is_empty() && !TRANSLATION.iter().any(|(_,url,_,_)|*url==self.url),
+                crate::tr!("其他服务","Other service")).clicked(){self.url="https://".into();}
+        });
+        if self.url.is_empty() {
+            settings_hint(ui,crate::tr!("选择后自动填好模型和地址。每次翻译前可预览并确认发送内容。","Presets fill in the model and address. Review each request before sending."));
+            return false;
+        }
+        let preset=TRANSLATION.iter().any(|(_,url,_,_)|*url==self.url);
+        let mut field=|ui:&mut egui::Ui|{
+            ui.horizontal(|ui|{
+                ui.label(crate::tr!("模型","Model"));
+                ui.add(egui::TextEdit::singleline(model).char_limit(80).desired_width(242.));
+            });
+        };
+        if preset {
+            ui.collapsing(crate::tr!("更换模型","Change model"),field);
+        } else {
+            field(ui);
+        }
+        !preset
+    }
+
+    fn github_login_ui(&mut self,ui:&mut egui::Ui,client:&'static str) {
+        use source_https::accounts::{github_login,Login};
+        let Some(state)=self.login.clone() else{
+            if ui.button(crate::tr!("用 GitHub 登录","Sign in with GitHub")).clicked(){
+                self.login=Some(github_login(client));
+                self.error.clear();
+                ui.ctx().request_repaint();
+            }
+            return;
+        };
+        if let Ok(mut login)=state.lock(){
+            match &mut *login {
+                Login::Waiting=>{ui.spinner();},
+                Login::Code(code)=>{
+                    ui.horizontal(|ui|{
+                        ui.monospace(code.as_str());
+                        if ui.button(crate::tr!("复制登录码","Copy code")).clicked(){ui.ctx().copy_text(code.clone());}
+                        ui.hyperlink_to(crate::tr!("去 GitHub 确认","Continue on GitHub"),"https://github.com/login/device");
+                    });
+                },
+                Login::Accepted(value)=>{
+                    self.secrets.entry(String::new()).or_default().value=std::mem::take(value);
+                    self.login=None;
+                    self.result=Some(crate::tr!("登录成功，确认后开始读取通知","Signed in. Confirm to read notifications."));
+                },
+                Login::Error(message)=>{self.error=message.to_string();self.login=None;},
+            }
+        }
+        if self.login.is_some(){
+            if ui.button(crate::tr!("取消登录","Cancel sign-in")).clicked(){self.login=None;}
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+        }
+    }
+
+    fn changes(&self) -> source_secrets::Changes {
+        self.secrets.iter().filter_map(|(slot, input)| {
+            if input.clear {
+                Some((slot.clone(), None))
+            } else if !input.value.is_empty() {
+                Some((slot.clone(), Some(input.value.clone())))
+            } else {
+                None
+            }
+        }).collect()
+    }
+}
+
+#[cfg(windows)]
+fn source_preset(manifest: &Manifest) -> String {
+    companion::Service::for_manifest(manifest).map(|service|service.url().to_owned())
+        .or_else(||manifest.loopback_default_url.clone())
+        .or_else(|| manifest.network.as_ref()?.url.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn visible_endpoint(url: &str) -> String {
+    url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization()).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn source_destination(ui: &mut egui::Ui, source: &source_https::NetworkSource) {
+    let host = url::Url::parse(&source.url).ok().and_then(|url| url.host_str().map(str::to_owned));
+    let target = format!("{} · {}", host.as_deref().unwrap_or(&source.url), source.key);
+    ui.add(egui::Label::new(target).truncate()).on_hover_text(visible_endpoint(&source.url));
+    for (header, value) in &source.headers {
+        let text = format!("{header}: {value}");
+        ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
+    }
+}
+
+#[cfg(windows)]
+fn source_credentials_ui(ui: &mut egui::Ui, network: &source_https::Network, dialog: &mut SourceDialog) {
+    if let Some(account)=network.account() {
+        let (label,url)=account.link();
+        if account==source_https::accounts::Account::GitHub {
+            settings_hint(ui,crate::tr!("只读取 GitHub 通知和仓库列表。","Read GitHub notifications and your repository list only."));
+        } else if account==source_https::accounts::Account::Todoist {
+            settings_hint(ui,crate::tr!("只读取 Todoist 任务列表。","Read your Todoist tasks only."));
+        } else if account==source_https::accounts::Account::Mimo {
+            settings_hint(ui,crate::tr!("只读取 MiMo 余额和每日用量。","Read MiMo balance and daily usage only."));
+        } else if network.reading(&dialog.plugin) {
+            settings_hint(ui,crate::tr!("岛仔只向微信读书请求所选周期的阅读统计。显示书名需单独开启。","Only request the selected period's reading statistics. Book titles are optional."));
+        }
+        if account==source_https::accounts::Account::GitHub {
+            if let Some(client)=source_https::accounts::github_id() {
+                dialog.github_login_ui(ui,client);
+            }
+        }
+        ui.hyperlink_to(label,url);
+        settings_hint(ui,crate::tr!("凭据保存在 Windows 凭据管理器。插件只接收读取结果。","Credentials stay in Windows Credential Manager. Only results reach the plugin."));
+    } else if dialog.model.is_some() {
+        if let Some((_,_,_,link))=source_https::accounts::TRANSLATION.iter().find(|(_,url,_,_)| *url==dialog.url){
+            ui.hyperlink_to(crate::tr!("获取此服务的密钥","Get an API key"),*link);
+        }
+    }
+    let sources = network.sources.as_deref().unwrap_or_default();
+    if network.credential.is_none() {
+        for source in sources.iter().filter(|source| source.credential.is_none()) {
+            source_destination(ui, source);
+        }
+    }
+    for (slot, credential) in network.credential_slots() {
+        let input = dialog.secrets.entry(slot.to_owned()).or_default();
+        ui.separator();
+        ui.label(egui::RichText::new(&credential.label).strong());
+        let known=network.account().is_some();
+        let destinations=|ui:&mut egui::Ui|{
+            for source in sources.iter().filter(|source| slot.is_empty() || source.credential.as_deref() == Some(slot)) {
+                source_destination(ui, source);
+            }
+        };
+        if !known {destinations(ui);}
+        ui.push_id(slot,|ui|{
+            ui.collapsing(crate::tr!("查看接口详情","API details"),|ui|{
+                if known {destinations(ui);}
+                settings_hint(ui, &crate::tr!("凭据请求头 · {}", "Credential header · {}"; &credential.header));
+            });
+        });
+        if let Some(url) = credential.exchange_url() {
+            settings_hint(ui, crate::tr!("此密钥还会发送到以下地址换取访问令牌。", "This key is also sent to this address to obtain an access token."));
+            ui.add(egui::Label::new(url).truncate()).on_hover_text(url);
+        }
+        let hint = if input.stored { crate::tr!("已保存，填入新值可更换", "Saved. Enter a new value to replace it") }
+            else if !slot.is_empty() { crate::tr!("未配置，可稍后填写", "Not configured. You can add it later") }
+            else { crate::tr!("输入密钥", "Enter key") };
+        ui.add_enabled(!input.clear, egui::TextEdit::singleline(&mut input.value)
+            .id(egui::Id::new(("source-credential", &dialog.plugin, slot)))
+            .password(true).char_limit(2048).desired_width(365.0).hint_text(hint));
+        if input.stored && !slot.is_empty() {
+            ui.checkbox(&mut input.clear, crate::tr!("清除此凭据", "Clear this credential"));
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn source_credential_fields_show_destinations_and_keep_inputs_separate() -> Result<()> {
+    use super::management_test::{frame, has_text};
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    let single = json!({"hosts":["example.com"], "url":"https://example.com/data",
+        "credential":{"label":"旧版密钥","header":"Authorization"}});
+    let named = json!({"hosts":["api.example.com","usage.example.com"],
+        "sources":[{"key":"balance","url":"https://api.example.com/data","credential":"api"},
+            {"key":"usage","url":"https://usage.example.com/data","credential":"web","headers":{"anthropic-version":"2026-10-21"}}],
+        "credentials":[{"id":"api","label":"余额密钥","header":"Authorization"},
+            {"id":"web","label":"网页登录令牌","header":"Authorization"}]});
+    for (config, labels, slot) in [
+        (single, vec!["旧版密钥"], ""),
+        (named, vec!["余额密钥", "网页登录令牌", "api.example.com · balance", "usage.example.com · usage", "anthropic-version: 2026-10-21"], "web"),
+    ] {
+        let network: source_https::Network = serde_json::from_value(config)?;
+        assert!(network.valid(&Values::new()));
+        let mut dialog = SourceDialog {
+            import:Default::default(), provider: None, choice: Default::default(), show_pinned: false,
+            model:None, login:None, plugin: "example.form".into(), url: String::new(), private_ip: String::new(), network: Some(network.clone()),
+            loopback_paths: Vec::new(), loopback_bearer: false, loopback_token: String::new(),
+            secrets: BTreeMap::new(), error: String::new(), result: None,
+        };
+        dialog.load_secrets(false);
+        let mut draw = |ui: &mut egui::Ui| source_credentials_ui(ui, &network, &mut dialog);
+        let output = frame(&ctx, vec![], &mut draw);
+        for label in labels { assert!(has_text(&output, label), "缺少授权提示：{label}"); }
+        let input = egui::Id::new(("source-credential", "example.form", slot));
+        assert!(ctx.read_response(input).is_some());
+        ctx.memory_mut(|memory| memory.request_focus(input));
+        let output = frame(&ctx, vec![egui::Event::Text("synthetic-input".into())], &mut draw);
+        assert!(!has_text(&output, "synthetic-input"));
+        assert_eq!(dialog.changes(), BTreeMap::from([(slot.to_owned(), Some("synthetic-input".into()))]));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 const SOURCE_DIALOG: &str = "plugin-source-dialog";
 
 fn forget_covers(ui: &egui::Ui) {
-    ui.data_mut(|data| data.remove::<CoverCache>(egui::Id::new(COVERS)));
+    release_settings_covers(ui.ctx());
+}
+
+pub(crate) fn release_settings_covers(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<CoverCache>(egui::Id::new(COVERS)));
+    #[cfg(windows)]
+    market_browse_ui::release_avatars(ctx);
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_covers_fit_the_view_and_release_on_settings_close() {
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, crate::app::Options { fetch_lyrics: false, pet_idle: 1e9 });
+    let draw = |width| {
+        super::management_test::frame(&ctx, vec![], |ui| {
+            assert!(plugin_cover(ui, egui::Id::new("test"), width, egui::CornerRadius::ZERO, "", false,
+                || Some(Ok(include_bytes!("examples/music-bar/cover.png").to_vec()))));
+        });
+    };
+    let bytes = || ctx.tex_manager().read().allocated().filter(|(_, meta)| meta.name == "plugin-cover")
+        .map(|(_, meta)| meta.bytes_used()).sum::<usize>();
+    app.window_layout().open();
+    draw(64.0);
+    assert_eq!(bytes(), 128 * 72 * 4);
+    draw(470.0);
+    assert!(bytes() >= 470 * 264 * 4);
+    let _ = ctx.run(Default::default(), |ctx| app.settings_ui(ctx, false));
+    assert_eq!(bytes(), 0);
+    app.window_layout().open();
+    ctx.set_pixels_per_point(2.0);
+    draw(160.0);
+    assert_eq!(bytes(), 384 * 216 * 4);
+    draw(170.0);
+    assert_eq!(bytes(), 384 * 216 * 4);
 }
 
 /// 插件封面，按 16:9 居中裁切。`muted` 用于已停用的插件：去色后淡化到 45%，
@@ -66,10 +355,17 @@ fn plugin_cover(
     muted: bool,
     load: impl FnOnce() -> Option<std::result::Result<Vec<u8>, ()>>,
 ) -> bool {
-    let key = if muted { key.with("muted") } else { key };
+    // 列表、卡片和详情按实际显示像素分档，缩放或打开大图时重新取清晰的封面。
+    let pixels = width * ui.ctx().pixels_per_point();
+    let edge = if pixels <= 128.0 { 128 } else if pixels <= 384.0 { 384 } else { 768 };
+    let key = key.with((muted, edge));
     let size = egui::vec2(width, width * 9.0 / 16.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let cache_id = egui::Id::new(COVERS);
+    if !ui.is_rect_visible(rect) {
+        return ui.data_mut(|data| data.get_temp_mut_or_default::<CoverCache>(cache_id)
+            .iter().any(|(id, texture)| *id == key && texture.is_some()));
+    }
     let cached = ui.data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<CoverCache>(cache_id);
         let index = cache.iter().position(|(id, _)| *id == key)?;
@@ -78,9 +374,6 @@ fn plugin_cover(
         cache.push_front(entry);
         Some(texture)
     });
-    if !ui.is_rect_visible(rect) {
-        return cached.is_some_and(|texture| texture.is_some());
-    }
     let frame = ui.ctx().cumulative_pass_nr();
     let queued = cached.is_none()
         && !ui.data_mut(|data| {
@@ -112,7 +405,7 @@ fn plugin_cover(
                 let crop_h = h.min((w * 9 / 16).max(1));
                 let mut pixels = image
                     .crop_imm((w - crop_w) / 2, (h - crop_h) / 2, crop_w, crop_h)
-                    .thumbnail(768, 432)
+                    .thumbnail(edge, edge * 9 / 16)
                     .to_rgba8();
                 if muted {
                     for pixel in pixels.pixels_mut() {
@@ -162,7 +455,7 @@ fn plugin_cover(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             if pending {
-                "正在加载封面…"
+                crate::tr!("正在加载封面…", "Loading cover…")
             } else {
                 placeholder
             },
@@ -217,19 +510,37 @@ fn ok_color(ui: &egui::Ui) -> Color32 {
 /// 插件提供的设置项，不论落在哪个设置页（待办、日程、外观材质……），标题旁都用它标出来源。
 /// 新增插件设置入口时也调用这里，不单独画。
 pub(crate) fn plugin_tag(ui: &mut egui::Ui) {
-    small_tag(ui, "插件");
+    small_tag(ui, crate::tr!("插件", "Plugin"));
+}
+
+pub(crate) fn sidebar_plugin_tag(ui: &egui::Ui, row: egui::Rect) {
+    let (galley, fg, bg) = tag_style(ui, crate::tr!("插件", "Plugin"));
+    let size = galley.size() + egui::vec2(12.0, 2.0);
+    let center = egui::pos2(row.right() - 7.0 - size.x / 2.0, row.center().y);
+    paint_tag(ui, egui::Rect::from_center_size(center, size), galley, fg, bg);
 }
 
 /// 名称旁的小标签，例如「官方」「验收样例」「插件」。高度贴着文字，不撑高标题行。
 fn small_tag(ui: &mut egui::Ui, label: &str) {
+    let (galley, fg, bg) = tag_style(ui, label);
+    let size = galley.size() + egui::vec2(12.0, 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_tag(ui, rect, galley, fg, bg);
+}
+
+fn tag_style(ui: &egui::Ui, label: &str) -> (std::sync::Arc<egui::Galley>, Color32, Color32) {
     let ctx = ui.ctx().clone();
     let fg = color(&ctx, Color32::from_rgb(215, 201, 252), Color32::from_rgb(91, 80, 140));
     let bg = color(&ctx, Color32::from_rgb(57, 49, 81), Color32::from_rgb(237, 232, 249));
     let galley = ui.fonts(|fonts| {
         fonts.layout_no_wrap(label.to_owned(), egui::FontId::proportional(10.5), fg)
     });
-    let size = galley.size() + egui::vec2(12.0, 2.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    (galley, fg, bg)
+}
+
+fn paint_tag(
+    ui: &egui::Ui, rect: egui::Rect, galley: std::sync::Arc<egui::Galley>, fg: Color32, bg: Color32,
+) {
     ui.painter().rect_filled(rect, 4.0, bg);
     let pos = rect.min + egui::vec2(6.0, 1.0);
     ui.painter().galley(pos, galley.clone(), fg);
@@ -252,7 +563,7 @@ fn clamped_text(ui: &mut egui::Ui, text: &str, size: f32, rows: usize, tint: Col
     let galley = ui.fonts(|fonts| fonts.layout_job(job));
     let height = ui.fonts(|fonts| fonts.row_height(&egui::FontId::proportional(size))) * rows as f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let clipped = galley.rows.len() >= rows && galley.text() != text;
+    let clipped = galley.elided;
     ui.painter().galley(rect.min, galley, tint);
     if clipped {
         response.on_hover_text(text);
@@ -382,24 +693,6 @@ fn segmented_counts(
     chosen.filter(|&index| index != selected)
 }
 
-/// 筛选用的圆角小标签。
-#[cfg(windows)]
-fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let fill = if on { plugin_accent(ui) } else { card_color(ui) };
-    let text_color = if on { Color32::WHITE } else { muted_color(ui) };
-    let stroke = if on { plugin_accent(ui) } else { line_color(ui) };
-    let response = ui.add(
-        egui::Button::new(egui::RichText::new(text).size(12.0).color(text_color))
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, stroke))
-            .corner_radius(11.0)
-            .min_size(egui::vec2(0.0, 22.0)),
-    );
-    let _ = ctx;
-    response
-}
-
 const PLUGIN_SWITCH_WIDTH: f32 = 38.0;
 
 /// 插件开关统一用紫色表示开启、灰色表示关闭。
@@ -441,7 +734,7 @@ fn plugin_switch_sized(ui: &mut egui::Ui, id: &str, on: bool, label: &str, size:
     response.on_hover_text(label).clicked()
 }
 
-fn plugin_setting_switch_row(
+pub(crate) fn plugin_setting_switch_row(
     ui: &mut egui::Ui,
     id: &str,
     title: &str,
@@ -500,7 +793,7 @@ fn path_button(ui: &mut egui::Ui, text: &str, warn: bool, tip: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn market_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+pub(super) fn market_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE))
         .fill(plugin_accent(ui))
         .corner_radius(6.0)
@@ -545,17 +838,16 @@ fn option_card(ui: &mut egui::Ui, title: &str, detail: &str, danger: bool) -> bo
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PluginPage {
-    Market,
+    Market(MarketView),
     Mine,
-    TestMarket,
 }
 
 /// 「开发者工具」入口：代码图标加正常字色，悬停变紫并出现下划线，一看就能点。
 #[cfg(windows)]
 fn developer_link(ui: &mut egui::Ui) -> bool {
-    let text = "开发者工具";
+    let text = crate::tr!("开发者工具", "Developer tools");
     let id = egui::Id::new("plugin-developer-link");
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
     let tint = if hovered {
@@ -593,19 +885,20 @@ fn developer_link(ui: &mut egui::Ui) -> bool {
 }
 
 /// 设置归属在界面上的名字，顺序与设置侧栏一致。
-const OWNERS: [(&str, &str); 8] = [
-    ("appearance", "外观"),
-    ("pages", "页面管理"),
-    ("status", "独立功能"),
-    ("calendar", "日程"),
-    ("tasks", "待办与置物"),
-    ("quota", "AI 额度"),
-    ("wireless", "无线设备"),
-    ("mail", "邮箱"),
-];
+fn owners() -> [(&'static str, &'static str); 9] {[
+    ("appearance", crate::tr!("外观", "Appearance")),
+    ("pages", crate::tr!("页面管理", "Pages")),
+    ("status", crate::tr!("独立功能", "Standalone features")),
+    ("music", crate::tr!("音乐", "Music")),
+    ("calendar", crate::tr!("日程", "Calendar")),
+    ("tasks", crate::tr!("待办与置物", "Tasks and shelf")),
+    ("quota", crate::tr!("AI 额度", "AI Quota")),
+    ("wireless", crate::tr!("无线设备", "Wireless")),
+    ("mail", crate::tr!("邮箱", "Mail")),
+]}
 
 fn owner_label(owner: &str) -> Option<&'static str> {
-    OWNERS
+    owners()
         .iter()
         .find(|(key, _)| *key == owner)
         .map(|(_, label)| *label)
@@ -616,6 +909,7 @@ fn owner_settings_tab(owner: &str) -> usize {
         "calendar" => crate::app::PAGE_SETTINGS_TABS[crate::app::CALENDAR_PAGE],
         "quota" => crate::app::PAGE_SETTINGS_TABS[crate::app::QUOTA_PAGE],
         "mail" => crate::app::PAGE_SETTINGS_TABS[crate::app::MAIL_PAGE],
+        "music" => crate::app::PAGE_SETTINGS_TABS[crate::app::MUSIC_PAGE],
         "pages" | "status" => crate::extras::SETTINGS_TAB_PAGES,
         "wireless" => crate::extras::SETTINGS_TAB_WIRELESS,
         "appearance" => crate::extras::SETTINGS_TAB_APPEARANCE,
@@ -623,27 +917,27 @@ fn owner_settings_tab(owner: &str) -> usize {
     }
 }
 
-fn standalone_settings_page(manifest: &Manifest) -> bool {
+pub(super) fn standalone_settings_page(manifest: &Manifest) -> bool {
     manifest.owner == "status" && manifest.is_status_page()
-        && (manifest.has_settings() || manifest.has_surface(Surface::IslandPinned)
-            || manifest.source_kind().is_some())
+        && (manifest.has_settings_content() || manifest.source_kind().is_some() || manifest.has_capability("codex.tasks")
+            || manifest.events.as_ref().is_some_and(|events| events.contains(&EventName::DeviceUse)))
 }
 
 // 官方面板按实际用途分组。其他清单字段保持原来的显示顺序。
 fn settings_section(id: &str, key: &str) -> (u8, &'static str) {
     match (id, key) {
-        ("daozai.gold", "unit" | "range" | "up_color") => (1, "报价"),
-        ("daozai.gold", "alert_usd" | "alert_cny") => (2, "价格提醒"),
-        ("daozai.live-pay", "salary" | "days" | "start" | "end") => (1, "薪资与班次"),
-        ("daozai.live-pay", "breaks") => (2, "休息时段"),
-        ("daozai.world-clock", "cities") => (1, "城市"),
-        ("daozai.days", "days") => (1, "我的日子"),
-        ("daozai.days", "show_holidays") => (2, "显示"),
+        ("daozai.gold", "unit" | "range" | "up_color") => (1, crate::tr!("报价", "Quotes")),
+        ("daozai.gold", "alert_usd" | "alert_cny") => (2, crate::tr!("价格提醒", "Price alerts")),
+        ("daozai.live-pay", "salary" | "days" | "start" | "end") => (1, crate::tr!("薪资与班次", "Pay and shifts")),
+        ("daozai.live-pay", "breaks") => (2, crate::tr!("休息时段", "Breaks")),
+        ("daozai.world-clock", "cities") => (1, crate::tr!("城市", "Cities")),
+        ("daozai.days", "days") => (1, crate::tr!("我的日子", "My dates")),
+        ("daozai.days", "show_holidays") => (2, crate::tr!("显示", "Display")),
         ("daozai.notes", "pin_mode")
         | ("daozai.live-pay", "pinned_show")
         | ("daozai.world-clock", "pinned_city")
-        | ("daozai.days", "pinned_day") => (3, "常驻内容"),
-        _ => (0, "设置"),
+        | ("daozai.days", "pinned_day") => (3, crate::tr!("常驻内容", "Pinned content")),
+        _ => (0, crate::tr!("设置", "Settings")),
     }
 }
 
@@ -682,7 +976,9 @@ fn row_separator(ui: &mut egui::Ui) {
 }
 
 #[cfg(all(windows, feature = "sdk-material"))]
-const CAPTURE_PERMISSION: &str = "读取岛体背后一小块屏幕画面，只在本机用于绘制材质，不保存、不上传；插件本身没有网络和文件权限。";
+fn capture_permission() -> &'static str {
+    crate::tr!("读取岛体背后一小块屏幕画面，只在本机用于绘制材质，不保存、不上传；插件本身没有网络和文件权限。", "Uses a small area behind the island to draw materials locally. Captures are neither stored nor uploaded, and the plugin has no network or file access.")
+}
 
 #[cfg(all(windows, feature = "sdk-material"))]
 fn material_name(ui: &egui::Ui, name: &str, selected: bool, active: bool) -> egui::RichText {
@@ -750,15 +1046,15 @@ fn material_error(ui: &mut egui::Ui) {
 }
 
 impl LocalPlugins {
-    pub(crate) fn page_shortcut_settings(&self, ui: &mut egui::Ui, show: &mut bool, hide_arrows: &mut bool) -> bool {
+    pub(crate) fn page_shortcut_settings(&self, ui: &mut egui::Ui, show: &mut bool, hide_arrows: &mut bool, hide_dots: &mut bool) -> bool {
         if self.active_page_shortcut_colors().is_none() {
             return false;
         }
         let display_changed = plugin_setting_switch_row(
             ui,
             "page-shortcuts-display",
-            "快捷切换图标",
-            "在岛仔展开后的底部与页码点同排显示",
+            crate::tr!("快捷切换图标", "Page shortcut icons"),
+            crate::tr!("开启至少两个页面后，图标显示在展开页底部", "Enable at least two pages to show icons at the bottom"),
             *show,
             true,
         );
@@ -769,15 +1065,27 @@ impl LocalPlugins {
         let arrows_changed = plugin_setting_switch_row(
             ui,
             "page-shortcuts-hide-arrows",
-            "隐藏左右翻页箭头",
-            "显示快捷切换图标时生效",
+            crate::tr!("隐藏左右翻页箭头", "Hide page arrows"),
+            crate::tr!("显示快捷切换图标时生效", "Applies when shortcut icons are shown"),
             *hide_arrows,
             true,
         );
         if arrows_changed {
             *hide_arrows = !*hide_arrows;
         }
-        if display_changed || arrows_changed {
+        ui.separator();
+        let dots_changed = plugin_setting_switch_row(
+            ui,
+            "page-shortcuts-hide-dots",
+            crate::tr!("隐藏页码点", "Hide page dots"),
+            crate::tr!("只显示居中的快捷切换图标", "Center the shortcut icons without page dots"),
+            *hide_dots,
+            true,
+        );
+        if dots_changed {
+            *hide_dots = !*hide_dots;
+        }
+        if display_changed || arrows_changed || dots_changed {
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
         true
@@ -789,77 +1097,119 @@ impl LocalPlugins {
         ui: &mut egui::Ui,
         enhancement: &crate::bt::halo_component::Component,
         wireless_on: bool,
+        devices: &[crate::bt::Device],
     ) {
-        let Some(record) = self
+        self.smart_match_settings(ui, wireless_on, devices, enhancement);
+        let component = enhancement.status();
+        let error_id = ui.id().with("wireless-compat-enable-error");
+        let remove_control = |ui: &mut egui::Ui, active: bool| {
+            if !component.busy && component.has_cache && !active {
+                ui.collapsing(crate::tr!("卸载电量增强", "Remove battery component"), |ui| {
+                    settings_hint(ui, crate::tr!("清除本机组件及旧版本，保留兼容包和电量核对记录。", "Remove cached versions. Keep the compatibility pack and confirmed readings."));
+                    if ui.small_button(crate::tr!("确认卸载", "Confirm removal")).clicked() {
+                        let error = enhancement.set_enabled(false, false, || {})
+                            .and_then(|_| enhancement.uninstall()).err();
+                        ui.data_mut(|data| data.insert_temp(error_id, error));
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            if let Some(error) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
+                settings_hint(ui, &error);
+            }
+        };
+        let Some((package, enabled)) = self
             .records
             .get(WIRELESS_PLUGIN_ID)
             .filter(|record| record.from_market)
+            .and_then(|record| Some((record.package.as_ref()?, record.enabled)))
         else {
+            remove_control(ui, false);
             return;
         };
-        let Some(package) = record.package.as_ref() else {
-            return;
-        };
-        let enabled = record.enabled;
         let version = format!("{} v{}", package.manifest.name, package.manifest.version);
-        let error_id = ui.id().with("wireless-compat-enable-error");
         let mut toggle = false;
         let mut enhancement_toggle = false;
         let mut enhancement_update = false;
-        let component = enhancement.status();
+        let mut enhancement_restore = false;
+        if component.busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let enhancement_title = match component.verified_install {
+            Some(Some([major, minor, patch])) => crate::tr!(
+                "电量增强 · v{}.{}.{}", "Battery reporting · v{}.{}.{}"; major, minor, patch
+            ),
+            Some(None) => crate::tr!("电量增强 · 版本未知", "Battery reporting · Version unknown").to_owned(),
+            None if component.busy => crate::tr!("电量增强 · 正在准备", "Battery reporting · Preparing").to_owned(),
+            None => crate::tr!("电量增强 · 未安装", "Battery reporting · Not installed").to_owned(),
+        };
         let can_start = enabled && wireless_on;
 
-        crate::extras::settings_label(ui, "设备兼容");
+        crate::extras::settings_label(ui, crate::tr!("设备兼容", "Device compatibility"));
         settings_card(ui, |ui| {
             toggle = plugin_setting_switch_row(
-                ui, WIRELESS_PLUGIN_ID, "启用兼容包", &version, enabled, true,
+                ui, WIRELESS_PLUGIN_ID, crate::tr!("启用兼容包", "Enable compatibility pack"), &version, enabled, true,
             );
             ui.add_enabled_ui(can_start || component.enabled, |ui| {
                 enhancement_toggle = plugin_setting_switch_row(
-                    ui, "wireless-battery-component", "电量增强",
-                    if component.busy { "正在准备 HaloBattery 采集组件…" }
-                    else if component.installed { "HaloBattery 采集组件已就绪" }
-                    else { "首次开启时单独下载 HaloBattery 采集组件" },
+                    ui, "wireless-battery-component", &enhancement_title,
+                    crate::tr!("自动读取已连接的 AirPods 和兼容接收器电量", "Automatically read battery levels for connected AirPods and compatible receivers"),
                     component.enabled, true,
                 );
             });
-            if let Some(error) = &component.error {
-                settings_hint(ui, error);
+            if !component.enabled && !component.busy {
+                if let Some(message) = component.update_message {
+                    settings_hint(ui, message);
+                } else if component.verified_install.is_none() {
+                    settings_hint(ui, crate::tr!("首次开启需联网下载约 9 MB，安装后可离线使用。", "First use requires a 9 MB download. Works offline after installation."));
+                }
             }
-            if can_start && component.enabled && !component.busy {
-                enhancement_update = ui.small_button(
-                    if component.installed { "检查组件更新" } else { "重试下载" }
-                ).clicked();
+            if component.enabled && !can_start {
+                settings_hint(ui, crate::tr!("采集已暂停，开启无线设备和兼容包后恢复。", "Paused until wireless devices and the compatibility pack are enabled."));
             }
-            egui::CollapsingHeader::new(egui::RichText::new("兼容接收器").size(12.5))
-                .id_salt("wireless-compat-receivers")
-                .show(ui, |ui| {
+            if can_start && component.enabled {
+                if let Some(error) = &component.error {
+                    settings_hint(ui, error);
+                }
+                if component.busy {
+                    settings_hint(ui, crate::tr!("正在准备 HaloBattery 采集组件…", "Preparing the HaloBattery component…"));
+                } else if component.preview {
+                    settings_hint(ui, crate::tr!("使用本地验收组件", "Using the local test component"));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        enhancement_update = ui.small_button(
+                            if component.installed { crate::tr!("检查组件更新", "Check for component updates") } else { crate::tr!("下载组件", "Download component") }
+                        ).clicked();
+                        if component.rollback {
+                            enhancement_restore = ui.small_button(crate::tr!("切换到上一版", "Restore previous version")).clicked();
+                        }
+                        if let Some(message) = component.update_message {
+                            settings_hint(ui, message);
+                        }
+                    });
+                }
+            }
+            if package.manifest.settings_info.is_some() {
+                settings_info::show(ui, package);
+            } else {
+                settings_info::folding_section(ui, crate::tr!("兼容接收器", "Compatible receivers"), true, |ui| {
                     let Ok(table) = package.wireless_table() else {
-                        settings_hint(ui, "无法读取兼容接收器名单");
+                        settings_hint(ui, crate::tr!("无法读取兼容接收器名单", "Unable to read the receiver list"));
                         return;
                     };
                     let receivers = table.receivers();
                     settings_hint(
                         ui,
-                        &format!("此包补充识别 {} 个 2.4G USB 接收器，可按 USB ID 核对。", receivers.len()),
+                        &crate::tr!("此包补充识别 {} 个 2.4G USB 接收器，可按 USB ID 核对。", "This pack adds support for {} 2.4 GHz USB receivers. Check by USB ID."; receivers.len()),
                     );
-                    egui::Grid::new("wireless-compat-receiver-list")
-                        .num_columns(2)
-                        .min_row_height(18.0)
-                        .max_col_width((ui.available_width() - 90.0).max(100.0))
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            for ((vid, pid), name) in receivers {
-                                ui.add(egui::Label::new(egui::RichText::new(name).size(12.5)).wrap());
-                                settings_hint(ui, &format!("{vid:04X}:{pid:04X}"));
-                                ui.end_row();
-                            }
-                        });
+                    settings_info::draw_rows(ui, true, receivers.map(|((vid, pid), name)| {
+                        (name, format!("{vid:04X}:{pid:04X}"))
+                    }));
                 });
-            ui.hyperlink_to("反馈设备适配", WIRELESS_FEEDBACK_URL);
-            if let Some(error) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
-                settings_hint(ui, &error);
             }
+            ui.hyperlink_to(crate::tr!("反馈设备适配", "Request device support"), WIRELESS_FEEDBACK_URL);
+            remove_control(ui, can_start && component.enabled);
         });
         if toggle {
             let error = self
@@ -872,15 +1222,23 @@ impl LocalPlugins {
             ui.data_mut(|data| data.insert_temp(error_id, error));
             ui.ctx().request_repaint();
         }
-        if enhancement_toggle || enhancement_update {
+        if enhancement_toggle || enhancement_update || enhancement_restore {
             let ctx = ui.ctx().clone();
-            let wake = move || ctx.request_repaint();
+            let viewport = ctx.viewport_id();
+            let wake = move || {
+                ctx.request_repaint_of(viewport);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            };
             if enhancement_toggle {
-                if let Err(error) = enhancement.set_enabled(!component.enabled, wake) {
-                    ui.data_mut(|data| data.insert_temp(error_id, Some(error)));
-                }
-            } else {
+                let error = enhancement.set_enabled(!component.enabled, true, wake).err();
+                ui.data_mut(|data| data.insert_temp(error_id, error));
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            } else if enhancement_restore {
+                enhancement.rollback(wake);
+            } else if component.installed {
                 enhancement.check_update(wake);
+            } else {
+                enhancement.retry(wake);
             }
             ui.ctx().request_repaint();
         }
@@ -896,7 +1254,7 @@ impl LocalPlugins {
         let (id, body) = cards.nth(self.card_index).unwrap();
         c.fill(42., 130., 335., 40., 9., theme::CARD);
         let manifest = &self.records[id].package.as_ref().unwrap().manifest;
-        let has_settings = manifest.has_settings() || manifest.has_surface(Surface::IslandPinned);
+        let has_settings = manifest.has_settings_content();
         c.text(
             52.,
             145.,
@@ -937,7 +1295,7 @@ impl LocalPlugins {
                 40.,
                 "local-plugin-next",
             )
-            .on_hover_text("下一张卡片")
+            .on_hover_text(crate::tr!("下一张卡片", "Next card"))
             .clicked()
             {
                 self.card_index = (self.card_index + 1) % count;
@@ -946,7 +1304,7 @@ impl LocalPlugins {
         if has_settings {
             let response = c
                 .hit(349., 130., 28., 40., "local-plugin-settings")
-                .on_hover_text("打开插件设置");
+                .on_hover_text(crate::tr!("打开插件设置", "Open plugin settings"));
             let (hover, press) = c.hover_t(&response);
             c.circle(
                 363.,
@@ -983,11 +1341,93 @@ impl LocalPlugins {
     #[cfg(windows)]
     fn current_page(&self, ui: &egui::Ui, nothing_installed: bool) -> PluginPage {
         ui.data(|data| data.get_temp::<PluginPage>(egui::Id::new("settings-plugins-market")))
-            .unwrap_or(if nothing_installed && self.invalid.is_empty() {
-                PluginPage::Market
+            .unwrap_or(if crate::model::plugin_trial() {
+                PluginPage::Market(MarketView::Local)
+            }else if nothing_installed && self.invalid.is_empty() {
+                PluginPage::Market(MarketView::Online)
             } else {
                 PluginPage::Mine
             })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sidebar_market_listings(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
+        let entries: Vec<_> = self.unread_market_listings().collect();
+        if entries.is_empty() {
+            return false;
+        }
+
+        let row = response.rect;
+        let painter = ui.painter();
+        let purple = color(ui.ctx(), Color32::from_rgb(181, 151, 249), Color32::from_rgb(110, 82, 168));
+        let text = color(ui.ctx(), Color32::from_rgb(220, 203, 255), Color32::from_rgb(91, 69, 141));
+        let galley = painter.layout_no_wrap(
+            crate::tr!("上新", "New").to_owned(), egui::FontId::proportional(11.0), text,
+        );
+        let position = row.right_center() - egui::vec2(8.0 + galley.size().x, galley.size().y / 2.0);
+        painter.circle_filled(egui::pos2(position.x - 6.0, row.center().y), 2.5, purple);
+        painter.galley(position, galley, text);
+
+        if response.clicked() {
+            market_browse_ui::open_new_listings(ui, entries.iter().map(|entry| entry.id.clone()).collect());
+            ui.data_mut(|data| data.insert_temp(
+                egui::Id::new("settings-plugins-market"), PluginPage::Market(MarketView::Online),
+            ));
+            self.mark_market_listings_read();
+            ui.ctx().request_repaint();
+            return true;
+        }
+
+        response.clone().on_hover_ui(|ui| {
+            ui.set_max_width(280.0);
+            ui.strong(crate::tr!("插件上新", "New plugins"));
+            for entry in entries.iter().take(5) {
+                let name = &entry.name;
+                let author = &entry.author;
+                ui.label(crate::tr!("{name} · 作者 {author}", "{name} · by {author}";));
+            }
+            if entries.len() > 5 {
+                let remaining = entries.len() - 5;
+                settings_hint(ui, &crate::tr!("另有 {remaining} 款", "{remaining} more";));
+            }
+            settings_hint(ui, crate::tr!("点击查看上新", "Click to see new plugins"));
+        });
+        false
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn settings_scroll_id(&self, ui: &egui::Ui) -> egui::Id {
+        let page = self.current_page(ui, self.visible_ids().is_empty());
+        egui::Id::new(("settings-plugin-list-scroll", page))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn market_visible(&self, ui: &egui::Ui) -> bool {
+        self.current_page(ui, self.visible_ids().is_empty()) != PluginPage::Mine
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn market_return_top(
+        &self,
+        ui: &mut egui::Ui,
+        scroll: &egui::scroll_area::ScrollAreaOutput<()>,
+    ) {
+        let viewport = scroll.inner_rect;
+        let available = scroll.content_size.y - viewport.height();
+        let threshold = (viewport.height() * 0.65).max(200.0).min((available - 24.0).max(48.0));
+        if available < 48.0 || scroll.state.offset.y < threshold {
+            return;
+        }
+        let size = egui::vec2(98.0, 30.0);
+        let rect = egui::Rect::from_min_size(viewport.right_bottom() - size - egui::vec2(18.0, 14.0), size);
+        let button = egui::Button::new(egui::RichText::new(crate::tr!("↑  回到顶部", "↑  Back to top")).size(12.0))
+            .fill(card_color(ui))
+            .stroke(egui::Stroke::new(1.0, plugin_accent(ui)))
+            .corner_radius(8.0);
+        if ui.put(rect, button).clicked() {
+            egui::scroll_area::State::default().store(ui.ctx(), scroll.id);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// 标题行右侧的「集市 / 已安装」切换条。已安装后面跟弱化的数量，有可更新的插件时带紫点。
@@ -998,7 +1438,7 @@ impl LocalPlugins {
             let key = egui::Id::new("settings-plugins-market");
             let previous = self.current_page(ui, ids.is_empty());
             let updates = ids.iter().filter(|id| self.market_update(id).is_some()).count();
-            let options = ["集市".to_owned(), "已安装".to_owned()];
+            let options = [crate::tr!("集市", "Market").to_owned(), crate::tr!("已安装", "Installed").to_owned()];
             let counts = [None, Some(ids.len() + self.invalid.len())];
             let selected = usize::from(previous == PluginPage::Mine);
             if let Some(index) = segmented_counts(
@@ -1010,12 +1450,17 @@ impl LocalPlugins {
                 &[false, updates > 0],
                 13.0,
             ) {
-                let page = if index == 0 { PluginPage::Market } else { PluginPage::Mine };
                 market_browse_ui::close_detail(ui);
-                if page == PluginPage::Market {
+                let page = if index == 0 {
+                    let view = if crate::model::plugin_trial(){MarketView::Local}else{MarketView::Online};
                     forget_covers(ui);
-                    self.refresh_official_catalog();
-                }
+                    if let Err(error) = self.load_market_view(view, true) {
+                        self.notice = error.to_string();
+                    }
+                    PluginPage::Market(view)
+                } else {
+                    PluginPage::Mine
+                };
                 ui.data_mut(|data| data.insert_temp(key, page));
             }
         }
@@ -1054,23 +1499,41 @@ impl LocalPlugins {
             }
             page
         };
+        #[cfg(windows)]
+        self.market_file_update_dialog(ui);
+        #[cfg(windows)]
+        self.upgrade_banner(ui);
+        #[cfg(windows)]
+        if let Some(path)=market::Catalog::trial_path(){
+            let trial=crate::model::plugin_trial();
+            ui.horizontal_wrapped(|ui|{
+                let label=if trial{crate::tr!("重启并返回原配置","Restart and return")}else{crate::tr!("重启体验新版插件","Restart to try plugins")};
+                if ui.add_enabled(!self.market_busy(),egui::Button::new(label)).clicked(){
+                    if trial || bounded(&path,64*1024).is_ok_and(|text| Some(market::sha256(text.as_bytes()).as_str())==crate::model::plugin_trial_digest()) {
+                        self.switch_trial=true;
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }else{ self.notice=crate::tr!("未找到与此测试版匹配的体验集市","Matching trial catalog is missing").into(); }
+                }
+                settings_hint(ui,if trial{crate::tr!("体验集市 · 设置、插件和插件密钥独立保存","Separate trial settings, plugins and plugin credentials")}else{crate::tr!("体验集市单独保存配置","Trial settings are saved separately")});
+            });
+            ui.add_space(5.);
+        }
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
             ui.add_space(4.0);
         }
         #[cfg(windows)]
-        if page != PluginPage::Mine {
-            match self.market(ui, page == PluginPage::Market) {
+        if let PluginPage::Market(view) = page {
+            match self.market(ui, view) {
                 market_browse_ui::MarketNav::Stay => {}
                 market_browse_ui::MarketNav::Mine => {
                     ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Mine));
                     ui.ctx().request_repaint();
                 }
-                market_browse_ui::MarketNav::Source { official } => {
+                market_browse_ui::MarketNav::Source(view) => {
                     forget_covers(ui);
                     self.notice.clear();
-                    let target = if official { PluginPage::Market } else { PluginPage::TestMarket };
-                    ui.data_mut(|data| data.insert_temp(page_id, target));
+                    ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(view)));
                     ui.ctx().request_repaint();
                 }
             }
@@ -1080,18 +1543,19 @@ impl LocalPlugins {
             // 教程里的「从模板创建」「打开开发者工具」在集市页直接弹出，盖在教程上面。
             self.guide_drawer(ui);
             if self.developer_dialog(ui) {
-                ui.data_mut(|data| data.insert_temp(page_id, PluginPage::TestMarket));
+                ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(MarketView::Local)));
             }
             plugin_feedback(ui);
-            return None;
+            return self.first_use_dialog(ui, tasks_on, calendar_on, quota_on);
         }
         if ids.is_empty() && self.invalid.is_empty() {
             settings_card(ui, |ui| {
-                ui.strong("还没有安装插件");
-                settings_hint(ui, "装好后可以在这里管理。");
+                ui.strong(crate::tr!("还没有安装插件", "No plugins installed"));
+                settings_hint(ui, crate::tr!("装好后可以在这里管理。", "Installed plugins appear here."));
                 #[cfg(windows)]
-                if ui.add(market_button(ui, "去插件集市")).clicked() {
-                    ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market));
+                if ui.add(market_button(ui, crate::tr!("去插件集市", "Browse plugins"))).clicked() {
+                    let view = MarketView::Online;
+                    ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(view)));
                 }
             });
         }
@@ -1103,7 +1567,7 @@ impl LocalPlugins {
                 .map(|package| package.manifest.owner.clone())
                 .unwrap_or_default()
         };
-        let mut groups: Vec<(String, Vec<String>)> = OWNERS
+        let mut groups: Vec<(String, Vec<String>)> = owners()
             .iter()
             .map(|(key, _)| ((*key).to_owned(), Vec::new()))
             .collect();
@@ -1119,7 +1583,7 @@ impl LocalPlugins {
                 continue;
             }
             let title = owner_label(&group_owner).unwrap_or(group_owner.as_str());
-            let note = if group_owner == "appearance" { "每类外观同时选用一个" } else { "" };
+            let note = if group_owner == "appearance" { crate::tr!("每类外观同时选用一个", "Select one per appearance type") } else { "" };
             group_header(ui, title, note);
             plugin_list(ui, |ui| {
                 for (index, id) in group.iter().enumerate() {
@@ -1143,7 +1607,7 @@ impl LocalPlugins {
             ui.add_space(14.0);
         }
         if !self.invalid.is_empty() {
-            group_header(ui, "需要处理", "");
+            group_header(ui, crate::tr!("需要处理", "Needs attention"), "");
             let invalid: Vec<_> = self.invalid.iter().cloned().collect();
             plugin_list(ui, |ui| {
                 for (index, id) in invalid.iter().enumerate() {
@@ -1173,25 +1637,20 @@ impl LocalPlugins {
                     ui.data_mut(|data| data.insert_temp(egui::Id::new("plugin-developer-tools"), true));
                 }
                 ui.label(
-                    egui::RichText::new("创建、校验与试装插件")
+                    egui::RichText::new(crate::tr!("创建、校验与试装插件", "Create, validate, and test plugins"))
                         .size(11.5)
                         .color(muted_color(ui)),
                 );
             });
             if self.developer_dialog(ui) {
-                ui.data_mut(|data| data.insert_temp(page_id, PluginPage::TestMarket));
+                ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(MarketView::Local)));
             }
         }
         #[cfg(windows)]
-        self.detail_drawer(ui, true);
+        self.detail_drawer(ui, MarketView::Online);
         #[cfg(windows)]
-        self.source_dialog(ui);
-        #[cfg(all(windows, feature = "sdk-material"))]
-        {
-            if self.confirm_material_permission(ui) {
-                jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_APPEARANCE));
-            }
-            material_error(ui);
+        if let Some(target) = self.first_use_dialog(ui, tasks_on, calendar_on, quota_on) {
+            jump = Some(target);
         }
         plugin_feedback(ui);
         jump
@@ -1223,10 +1682,11 @@ impl LocalPlugins {
             "calendar" => calendar_on,
             "quota" => quota_on,
             "status" => !r.status_page_disabled,
-            "pages" | "wireless" | "appearance" | "mail" => true,
+            "wireless" if manifest.has_surface(Surface::WirelessDevices) => self.live.contains(&Surface::WirelessDevices),
+            "pages" | "wireless" | "appearance" | "mail" | "music" => true,
             _ => tasks_on,
         };
-        let has_settings = manifest.has_settings() || manifest.has_surface(Surface::IslandPinned);
+        let has_settings = manifest.has_settings_content();
         #[cfg(windows)]
         let has_source = manifest.source_kind().is_some();
         let key = egui::Id::new(("installed", &r.origin, id, &manifest.version));
@@ -1268,23 +1728,25 @@ impl LocalPlugins {
         let owner_key = owner_key.as_str();
         let place = owner_label(owner_key).unwrap_or(owner_key);
         let (path, tip) = if material {
-            ("设置 › 外观 › 材质 ›".to_owned(), "前往外观设置".to_owned())
+            (crate::tr!("设置 › 外观 › 材质 ›", "Settings › Appearance › Material ›").to_owned(), crate::tr!("前往外观设置", "Open Appearance").to_owned())
+        } else if appearance == Some(appearance_assets::Kind::Lyrics) {
+            (crate::tr!("设置 › 音乐 › 歌词样式 ›", "Settings › Music › Lyrics style ›").to_owned(), crate::tr!("前往音乐设置", "Open Music").to_owned())
         } else if let Some(kind) = appearance {
-            (format!("设置 › 外观 › {} ›", kind.label()), "前往外观设置".to_owned())
+            (crate::tr!("设置 › 外观 › {} ›", "Settings › Appearance › {} ›"; kind.label()), crate::tr!("前往外观设置", "Open Appearance").to_owned())
         } else if standalone {
-            (format!("设置 › {name} ›"), "前往插件设置".to_owned())
+            (crate::tr!("设置 › {name} ›", "Settings › {name} ›";), crate::tr!("前往插件设置", "Open plugin settings").to_owned())
         } else if owner_key == "status" {
             (
-                format!("页面管理 › {place} ›"),
-                "管理这个插件的详情页和数据读取".to_owned(),
+                crate::tr!("页面管理 › {place} ›", "Pages › {place} ›";),
+                crate::tr!("管理这个插件的详情页和数据读取", "Manage the plugin page and data access").to_owned(),
             )
         } else if paused {
             (
-                format!("页面管理 › {place} ›"),
-                format!("「{place}」在页面管理里关着，打开后插件才会运行"),
+                crate::tr!("页面管理 › {place} ›", "Pages › {place} ›";),
+                crate::tr!("「{place}」在页面管理里关着，打开后插件才会运行", "Enable {place} in Pages to run this plugin";),
             )
         } else {
-            (format!("设置 › {place} ›"), "前往设置".to_owned())
+            (crate::tr!("设置 › {place} ›", "Settings › {place} ›";), crate::tr!("前往设置", "Open settings").to_owned())
         };
         let row_h = if runtime_error.is_some() { 58.0 } else { 42.0 };
         let row_w = ui.available_width();
@@ -1294,7 +1756,7 @@ impl LocalPlugins {
             |ui| {
             ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing.x = 12.0;
-            plugin_cover(ui, key, 64.0, egui::CornerRadius::same(6), "暂无封面", !on, || {
+            plugin_cover(ui, key, 64.0, egui::CornerRadius::same(6), crate::tr!("暂无封面", "No cover"), !on, || {
                 Some(cover.as_ref().map(|cover| cover.bytes().to_vec()).ok_or(()))
             });
             #[cfg(windows)]
@@ -1330,21 +1792,21 @@ impl LocalPlugins {
                                 .color(version_color),
                         );
                         if revoked {
-                            version_label.on_hover_text("此版本已撤回");
+                            version_label.on_hover_text(crate::tr!("此版本已撤回", "This version was withdrawn"));
                         }
                         #[cfg(windows)]
                         market_browse_ui::show_badge(ui, official_mark, preview_sample);
                     });
                     if retired && !revoked {
-                        settings_hint(ui, "已撤回 · 等待更新");
+                        settings_hint(ui, crate::tr!("已撤回 · 等待更新", "Withdrawn · Waiting for update"));
                     } else if !revoked && owner_key == "pages" && !on {
-                        settings_hint(ui, "启用后可在页面管理设置");
+                        settings_hint(ui, crate::tr!("启用后可在页面管理设置", "Enable to configure in Pages"));
                     } else if !revoked && appearance.is_some() && !on {
-                        settings_hint(ui, "启用后可在外观设置中选用");
+                        settings_hint(ui, crate::tr!("启用后可在外观设置中选用", "Enable to select in Appearance"));
                     } else if !revoked {
                         let show_path = |ui: &mut egui::Ui| {
                             if owner_key == "status" && !on {
-                                settings_hint(ui, "启用后显示功能页");
+                                settings_hint(ui, crate::tr!("启用后显示功能页", "Enable to show the page"));
                                 false
                             } else {
                                 path_button(ui, &path, paused, &tip)
@@ -1353,8 +1815,8 @@ impl LocalPlugins {
                         #[cfg(windows)]
                         let navigate = if has_source {
                             ui.horizontal(|ui| {
-                                let label = if self.source_grant(id).is_some() { "数据源已授权 ›" } else { "授权数据源 ›" };
-                                if path_button(ui, label, false, "管理这个插件可读取的数据源") {
+                                let label = if self.source_grant(id).is_some() { crate::tr!("数据源已授权 ›", "Data access granted ›") } else { crate::tr!("连接 ›", "Connect ›") };
+                                if path_button(ui, label, false, crate::tr!("管理这个插件可读取的数据源", "Manage data sources this plugin can read")) {
                                     self.open_source_dialog(ui, id);
                                 }
                                 (has_settings || owner_key == "status") && show_path(ui)
@@ -1367,20 +1829,22 @@ impl LocalPlugins {
                         #[cfg(windows)]
                         if let Some((label, url, time)) = self.source_attribution(id) {
                             ui.horizontal_wrapped(|ui| {
-                                let label = format!("数据来源 {label}");
+                                let label = crate::tr!("数据来源 {label}", "Source: {label}";);
                                 if let Some(url) = url {
                                     ui.hyperlink_to(label, url);
                                 } else {
                                     settings_hint(ui, &label);
                                 }
                                 if let Some(time) = time {
-                                    settings_hint(ui, &format!("最近取数 {}", time.format("%m-%d %H:%M")));
+                                    settings_hint(ui, &crate::tr!("最近取数 {}", "Last fetched {}"; time.format("%m-%d %H:%M")));
                                 }
                             });
                         }
                         if navigate {
                             if material {
                                 *jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_APPEARANCE));
+                            } else if appearance == Some(appearance_assets::Kind::Lyrics) {
+                                *jump = Some(SettingsNavigation::Tab(owner_settings_tab("music")));
                             } else if paused {
                                 *jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_PAGES));
                             } else if standalone || (on && has_settings) {
@@ -1391,7 +1855,7 @@ impl LocalPlugins {
                         }
                     }
                     if let Some(e) = &runtime_error {
-                        settings_hint(ui, &format!("刷新失败 · {e}"));
+                        settings_hint(ui, &crate::tr!("刷新失败 · {e}", "Refresh failed · {e}";));
                     }
                 },
             );
@@ -1399,51 +1863,65 @@ impl LocalPlugins {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 #[cfg(windows)]
                 ui.menu_button(egui::RichText::new("···").color(muted_color(ui)), |ui| {
+                    if !revoked {
+                        let label = Self::start_for_record(&self.records[id]).resume(on);
+                        if ui.button(label).clicked() {
+                            self.request_start(id);
+                            ui.close_menu();
+                        }
+                    }
                     let storage = self.records.get(id).and_then(|record| record.package.as_ref())
                         .is_some_and(|package| package.manifest.has_capability("storage"));
-                    if storage && ui.button("导出数据").clicked() {
-                        match crate::system::pick_folder_for("选择插件备份文件夹") {
+                    if storage && ui.button(crate::tr!("导出数据", "Export data")).clicked() {
+                        match crate::system::pick_folder_for(crate::tr!("选择插件备份文件夹", "Choose the plugin backup folder")) {
                             Ok(Some(folder)) => self.notice = match self.export_storage(id, &folder) {
-                                Ok(path) => format!("数据已导出到 {}", path.display()),
+                                Ok(path) => crate::tr!("数据已导出到 {}", "Data exported to {}"; path.display()),
                                 Err(error) => error.to_string(),
                             },
                             Ok(None) => {}
-                            Err(_) => self.notice = "无法选择备份文件夹".into(),
+                            Err(_) => self.notice = crate::tr!("无法选择备份文件夹", "Unable to select a backup folder").into(),
                         }
                         ui.close_menu();
                     }
-                    if storage && ui.button("导入数据").on_hover_text("导入会替换此插件的私有数据").clicked() {
-                        match crate::system::pick_files_for("选择要导入的插件数据备份", false) {
+                    if storage && ui.button(crate::tr!("导入数据", "Import data")).on_hover_text(crate::tr!("导入会替换此插件的私有数据", "Importing replaces this plugin's private data")).clicked() {
+                        match crate::system::pick_files_for(crate::tr!("选择要导入的插件数据备份", "Choose the plugin data backup to import"), false) {
                             Ok(files) => if let Some(path) = files.first() {
                                 self.notice = self.import_storage(id, path).map_or_else(
-                                    |error| error.to_string(), |_| "插件数据已导入".into());
+                                    |error| error.to_string(), |_| crate::tr!("插件数据已导入", "Plugin data imported").into());
                             },
-                            Err(_) => self.notice = "无法选择备份文件".into(),
+                            Err(_) => self.notice = crate::tr!("无法选择备份文件", "Unable to select a backup file").into(),
                         }
                         ui.close_menu();
                     }
-                    if has_source && ui.button("管理数据源").clicked() {
+                    if has_source && ui.button(crate::tr!("管理数据源", "Manage data sources")).clicked() {
                         self.open_source_dialog(ui, id);
                         ui.close_menu();
                     }
-                    if (listed || runtime_error.is_some()) && ui.button("查看详情").clicked() {
+                    if (listed || runtime_error.is_some()) && ui.button(crate::tr!("查看详情", "View details")).clicked() {
                         market_browse_ui::select_detail(ui, id);
                         ui.close_menu();
                     }
-                    if ui.button("反馈问题").clicked() {
+                    if ui.button(crate::tr!("反馈问题", "Report issue")).clicked() {
                         request_plugin_feedback(ui, id, &name, &version);
                         ui.close_menu();
                     }
-                    if ui.button("卸载…").clicked() {
+                    if ui.button(crate::tr!("卸载…", "Uninstall…")).clicked() {
                         self.pending = Some(id.to_owned());
                         ui.close_menu();
                     }
                 });
                 #[cfg(not(windows))]
-                if ui.add(egui::Button::new("卸载…").frame(false)).clicked() {
+                if ui.add(egui::Button::new(crate::tr!("卸载…", "Uninstall…")).frame(false)).clicked() {
                     self.pending = Some(id.to_owned());
                 }
-                if !revoked && plugin_switch(ui, id, on, if on { "停用插件" } else { "启用插件" }) {
+                if !revoked && plugin_switch(ui, id, on, if on { crate::tr!("停用插件", "Disable plugin") } else { crate::tr!("启用插件", "Enable plugin") }) {
+                    #[cfg(windows)]
+                    if !on && !material && self.records.get(id).is_some_and(|r| r.package.as_ref().is_some_and(|p|
+                        p.manifest.setup.as_ref().is_some_and(|s| s.should_ask(r,&p.manifest)))
+                        || matches!(Self::start_for_record(r), first_use::Start::Authorize | first_use::Start::Connect)) {
+                        self.request_start(id);
+                        return;
+                    }
                     if material {
                         #[cfg(all(windows, feature = "sdk-material"))]
                         if self.request_material(ui, (!selected).then_some(id)) && !selected {
@@ -1463,8 +1941,8 @@ impl LocalPlugins {
                 #[cfg(windows)]
                 if let Some((official, latest)) = &update {
                     let response = ui
-                        .add_enabled(!self.market_busy(), market_button(ui, "更新"))
-                        .on_hover_text(format!("更新到 v{latest}，设置和开关保持原样"));
+                        .add_enabled(!self.market_busy(), market_button(ui, crate::tr!("更新", "Update")))
+                        .on_hover_text(crate::tr!("更新到 v{latest}，设置和开关保持原样", "Update to v{latest} and keep your settings";));
                     if response.clicked() {
                         self.notice = self
                             .market_action(*official, id)
@@ -1480,18 +1958,32 @@ impl LocalPlugins {
 
     #[cfg(windows)]
     fn open_source_dialog(&self, ui: &egui::Ui, id: &str) {
-        let url = match self.source_grant(id) {
-            Some(SourceGrant::Loopback(url) | SourceGrant::Https { url }) => url.clone(),
-            _ => self.records[id].network().and_then(|network| network.url.clone()).unwrap_or_default(),
+        let manifest = &self.records[id].package.as_ref().unwrap().manifest;
+        let grant = self.source_grant(id);
+        let url = match grant {
+            Some(SourceGrant::Loopback(url) | SourceGrant::LoopbackActions { url, .. } | SourceGrant::Https { url }
+                | SourceGrant::HttpsPrivate { url, .. } | SourceGrant::HttpsPost { url }) => url.clone(),
+            _ => source_preset(manifest),
         };
-        ui.data_mut(|data| {
-            data.insert_temp(egui::Id::new(SOURCE_DIALOG), SourceDialog {
-                plugin: id.to_owned(),
-                url,
-                secret: String::new(),
-                error: String::new(),
-            });
-        });
+        let private_ip = match grant {
+            Some(SourceGrant::HttpsPrivate { ip, .. }) => ip.to_string(),
+            _ => String::new(),
+        };
+        let mut dialog = SourceDialog {
+            import:Default::default(), provider: manifest.provider(),
+            login:None,
+            model:manifest.https_post().then(||self.records[id].values.get("model").cloned()).flatten(),
+            choice: match grant {
+                Some(SourceGrant::Native { choice, .. }) => choice.clone(),
+                _ => native_source::Choice::default(),
+            },
+            show_pinned: manifest.has_surface(Surface::IslandPinned) && (grant.is_none() || self.pinned_items().any(|(key, _)| key == id)),
+            plugin: id.to_owned(), url, private_ip, network: self.records[id].network().cloned(),
+            loopback_paths: manifest.write_sources.clone(), loopback_bearer: manifest.loopback_bearer, loopback_token: String::new(),
+            secrets: BTreeMap::new(), error: String::new(), result: None,
+        };
+        dialog.load_secrets(self.source_grant(id).is_some());
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(SOURCE_DIALOG), dialog));
     }
 
     #[cfg(windows)]
@@ -1499,16 +1991,38 @@ impl LocalPlugins {
         use crate::extras::{settings_modal_frame, settings_modal_title};
         let key = egui::Id::new(SOURCE_DIALOG);
         let Some(mut dialog) = ui.data(|data| data.get_temp::<SourceDialog>(key)) else { return; };
-        let id = &dialog.plugin;
+        let plugin = dialog.plugin.clone();
+        let id = &plugin;
         let Some(kind) = self.source_kind(id) else {
             ui.data_mut(|data| data.remove::<SourceDialog>(key));
             return;
         };
-        let name = &self.records[id].package.as_ref().unwrap().manifest.name;
-        let grant = self.source_grant(id);
+        let manifest = &self.records[id].package.as_ref().unwrap().manifest;
+        let preset = source_preset(manifest);
+        let companion = companion::Service::for_manifest(manifest);
+        let download = companion::Service::download_for(manifest);
+        let mijia = download == Some(companion::Service::Mijia) && dialog.url == preset;
+        let name = &manifest.name;
+        let grant = self.records[id].source_grant();
         let network = self.records[id].network().cloned();
+        let same_scope = match (dialog.network.as_ref(), network.as_ref()) {
+            (Some(before), Some(after)) => before.same_authorization(after),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_scope || dialog.provider != manifest.provider() || manifest.write_sources != dialog.loopback_paths || manifest.loopback_bearer != dialog.loopback_bearer {
+            self.open_source_dialog(ui, id);
+            return;
+        }
+        let source_failures = self.source_fetch.get(id).into_iter().flat_map(|fetch| fetch.failures());
+        let source_failures: Vec<_> = source_failures.map(|(key, reason)| {
+            let description = reason.description();
+            if key.is_empty() { description } else { format!("{key} · {description}") }
+        }).collect();
         let ctx = ui.ctx().clone();
         let mut pick = false;
+        let mut suggested_file = None;
+        let mut imported=None;
         let mut approve = false;
         let mut revoke = false;
         let modal = egui::Modal::new(key.with("window"))
@@ -1517,69 +2031,248 @@ impl LocalPlugins {
             .show(&ctx, |ui| {
                 ui.set_width(395.0);
                 settings_apply_style(ui);
-                let mut close = settings_modal_title(ui, "只读数据源");
-                ui.add(egui::Label::new(name).truncate());
-                settings_hint(ui, "仅在插件和所属页面均开启时刷新。");
+                let mut close = settings_modal_title(ui, if mijia {
+                    crate::tr!("连接米家", "Connect Mi Home")
+                } else if network.as_ref().is_some_and(|network| network.user_post) {
+                    if dialog.model.is_some() {crate::tr!("连接翻译服务", "Connect translation service")} else {crate::tr!("授权发送内容", "Authorize submissions")}
+                } else if kind == SourceKind::Native {
+                    crate::tr!("允许访问", "Allow access")
+                } else if dialog.loopback_paths.is_empty() {
+                    crate::tr!("连接只读数据", "Connect read-only data")
+                } else { crate::tr!("本机数据与操作", "Local data and actions") });
+                if !mijia { ui.add(egui::Label::new(name).truncate()); }
+                if !network.as_ref().is_some_and(|n|n.user_post) {
+                    settings_hint(ui, crate::tr!("仅在插件和所属页面均开启时刷新。", "Refreshes while the plugin and its page are enabled."));
+                }
                 if let Some(grant) = grant {
-                    ui.label("已授权读取");
+                    ui.colored_label(ok_color(ui), egui::RichText::new(dialog.result.unwrap_or(crate::tr!("已授权", "Authorized"))).strong());
                     let target = match grant {
+                        SourceGrant::Native { provider, .. } => provider.label().into(),
+                        SourceGrant::Companion(service) => service.name().into(),
+                        SourceGrant::TokenUsage => crate::tr!("Token Monitor 本机用量汇总","Local Token Monitor totals").into(),
                         SourceGrant::File(path) => path.to_string_lossy(),
-                        SourceGrant::Loopback(url) | SourceGrant::Https { url } => url.as_str().into(),
+                        SourceGrant::Imported(_) => crate::tr!("已导入本地副本，原文件未连接","Local copy imported. The file is not linked.").into(),
+                        SourceGrant::Loopback(url) | SourceGrant::LoopbackActions { url, .. }
+                        | SourceGrant::Https { url } | SourceGrant::HttpsPost { url } => visible_endpoint(url).into(),
+                        SourceGrant::HttpsPrivate { url, ip } => format!("{} · {ip}", visible_endpoint(url)).into(),
                         SourceGrant::HttpsSources { hosts, .. } => hosts.join("、").into(),
                     };
                     ui.add(egui::Label::new(target.as_ref()).truncate()).on_hover_text(target.as_ref());
+                } else if let Some(result) = dialog.result {
+                    settings_hint(ui, result);
                 }
                 match kind {
+                    SourceKind::Native => {
+                        let provider = manifest.provider().unwrap();
+                        let pinned = manifest.has_surface(Surface::IslandPinned);
+                        if provider == native_source::Provider::Creality {
+                            dialog.choice.names=native_source::printers::list(&self.records[id].values).into_iter().map(|(_,ip)|ip).collect();
+                        }
+                        approve = dialog.native_controls(ui, &mut self.native, provider, pinned, grant.is_some());
+                    }
+                    SourceKind::File if id==token_usage::PLUGIN && !manifest.source_file_optional => {
+                        ui.label(crate::tr!("连接本机 Token Monitor","Connect local Token Monitor"));
+                        settings_hint(ui,crate::tr!("先启动 Token Monitor，等它完成扫描。岛仔只读默认目录中的统计缓存，插件只收到用量、工具名和统计时间。","Start Token Monitor and wait for a scan. Only usage, tool names and timestamps reach the plugin."));
+                        if ui.button(crate::tr!("读取本机统计","Read local totals")).clicked(){
+                            imported=Some(SourceGrant::TokenUsage);
+                        }
+                        ui.collapsing(crate::tr!("其他方式与文件范围","Alternatives and file scope"),|ui|{
+                            settings_hint(ui,r"%APPDATA%\Token Monitor\collector-anchor.json");
+                            settings_hint(ui,crate::tr!("也可授权读取兼容的 v2 用量快照。插件将收到所选文件的全部内容，最大 128 KiB。","Alternatively share one compatible v2 snapshot, up to 128 KiB. The plugin will receive that entire file."));
+                            if let Some(path)=std::env::var_os("APPDATA").map(PathBuf::from)
+                                .map(|base|base.join("Token Monitor").join("daozai-token-usage.json")).filter(|p|p.is_file()){
+                                if ui.button(crate::tr!("连接已导出的用量快照","Connect exported snapshot")).clicked(){suggested_file=Some(path);}
+                            }
+                            pick=ui.button(crate::tr!("选择其他快照…","Choose another snapshot…")).clicked();
+                        });
+                    }
                     SourceKind::File => {
-                        pick = ui.button("选择并授权读取文件…").clicked();
-                        settings_hint(ui, "只读你选中的一个本地 UTF-8 文件。");
+                        if manifest.source_file_optional {
+                            dialog.import.draw(ui,id);
+                            if let Some(copy)=dialog.import.choice(){
+                                if ui.button(crate::tr!("确认导入副本","Confirm import")).clicked(){imported=Some(copy);}
+                            } else {
+                                pick=ui.button(crate::tr!("持续读取一个文件…","Link a file for continuous reading…")).clicked();
+                            }
+                        }else{
+                            pick = ui.button(if grant.is_some() { crate::tr!("更换读取文件…", "Change file…") } else { crate::tr!("选择并授权读取文件…", "Choose and authorize a file…") }).clicked();
+                        }
+                        settings_hint(ui, crate::tr!("只读一个本地 UTF-8 文本文件（最多 128 KiB）。截图和 PDF 需先转换。", "Reads one local UTF-8 text file up to 128 KiB. Convert images or PDFs first."));
                     }
                     SourceKind::Loopback => {
-                        ui.add(egui::TextEdit::singleline(&mut dialog.url)
-                            .char_limit(2048).desired_width(385.0)
-                            .hint_text("http://127.0.0.1:8080/status"));
-                        approve = ui.add_enabled(!dialog.url.trim().is_empty(),
-                            egui::Button::new("授权读取此地址")).clicked();
-                        settings_hint(ui, "仅向填写的本机地址发送 GET 请求。");
+                        if let Some(service)=download.filter(|_|dialog.url==preset){
+                            self.native.downloads.draw(service,ui,&self.dir);
+                        }
+                        let default_endpoint = !preset.is_empty() && dialog.url == preset;
+                        let known=default_endpoint && (companion.is_some() || download.is_some());
+                        if default_endpoint && !known {ui.label(visible_endpoint(&preset));}
+                        let before=dialog.url.clone();
+                        let edit_url = |ui: &mut egui::Ui, url: &mut String| {
+                            let masked = url.contains('?');
+                            ui.add(egui::TextEdit::singleline(url).password(masked)
+                                .char_limit(2048).desired_width(385.0)
+                                .hint_text("http://127.0.0.1:8080/status"));
+                        };
+                        if manifest.supports_codex_reader() {
+                            settings_hint(ui,crate::tr!("选用 CodexBridge 后关闭任务订阅，读取会话标识、项目、用量和额度。","Enabling CodexBridge disables task subscription and shares session IDs, projects, usage and quota."));
+                        } else if !default_endpoint {
+                            edit_url(ui, &mut dialog.url);
+                        } else if !mijia {
+                            ui.collapsing(crate::tr!("高级设置", "Advanced"), |ui| edit_url(ui, &mut dialog.url));
+                        }
+                        if mijia {
+                            ui.label(crate::tr!("2. 点「扫码登录」用米家 App 扫码，或点「体验演示」。\n3. 在桥接点「复制配对码」，粘贴到下方并授权。", "2. Choose QR sign-in and scan with Mi Home, or try the demo.\n3. Click Copy pairing code in the bridge and paste it below."));
+                            settings_hint(ui,crate::tr!("本机 127.0.0.1:39861 · /status 读取状态 · /control 控制设备和场景", "Local 127.0.0.1:39861 · /status reads device data · /control operates devices and runs scenes"));
+                        } else if known && !dialog.loopback_paths.is_empty() {
+                            settings_hint(ui,crate::tr!("允许查看进程。每次结束进程都需要你再次确认。","Allow process monitoring. Ending a process requires separate confirmation."));
+                        } else if known || manifest.supports_codex_reader() {
+                            // 预设连接的读取范围已在上方列明。
+                        } else if dialog.loopback_paths.is_empty() {
+                            settings_hint(ui, crate::tr!("仅向填写的本机地址发送 GET 请求。", "GET requests are sent only to the local address entered."));
+                        } else {
+                            settings_hint(ui, crate::tr!("刷新读取上述地址。点击插件按钮时向同一主机和端口发送 POST。", "Refresh reads the address above. Plugin buttons POST to the same host and port."));
+                            for source in &dialog.loopback_paths { ui.label(format!("POST {}", source.path)); }
+                        }
+                        if dialog.loopback_bearer {
+                            if download==Some(companion::Service::Process) {
+                                let choose=crate::tr!("选择配对文件 token.txt","Select token.txt");
+                                if ui.button(choose).clicked(){
+                                    match crate::system::pick_files_for(choose,false) {
+                                        Ok(paths)=>if let Some(path)=paths.first(){
+                                            dialog.loopback_token=companion::process_pairing_file(path).unwrap_or_default();
+                                            dialog.error=if dialog.loopback_token.is_empty(){
+                                                crate::tr!("请选择控制助手生成的 token.txt","Choose token.txt generated by the process bridge").to_owned()
+                                            }else{String::new()};
+                                        },
+                                        Err(e)=>dialog.error=e.to_string(),
+                                    }
+                                }
+                                if !dialog.loopback_token.is_empty() {
+                                    settings_hint(ui,crate::tr!("已选择配对凭据，连接前会先检查助手协议。","Pairing token selected. The service protocol will be checked before connecting."));
+                                }
+                            }
+                            let mut edit_token=|ui:&mut egui::Ui|{
+                                ui.add(egui::TextEdit::singleline(&mut dialog.loopback_token).password(true).char_limit(256).desired_width(365.0)
+                                    .hint_text(if mijia { crate::tr!("粘贴米家桥接配对码", "Paste the bridge pairing code") }
+                                        else { crate::tr!("配对凭据", "Pairing token") }));
+                            };
+                            if download==Some(companion::Service::Process) && default_endpoint {
+                                ui.collapsing(crate::tr!("手动输入配对凭据","Enter pairing token manually"),edit_token);
+                            }else{edit_token(ui);}
+                        }
+                        let label = if grant.is_some() { crate::tr!("更新授权", "Update access") }
+                            else if mijia { crate::tr!("授权并连接米家", "Allow and connect Mi Home") }
+                            else if known && dialog.loopback_paths.is_empty() {crate::tr!("允许并连接","Allow and connect")}
+                            else if dialog.loopback_paths.is_empty() { crate::tr!("授权读取此地址", "Grant access to this address") }
+                            else { crate::tr!("授权读取和本机动作", "Authorize reads and local actions") };
+                        approve = ui.add_enabled(!dialog.url.trim().is_empty()
+                            && (!dialog.loopback_bearer || source_write::valid_token(dialog.loopback_token.trim())),
+                            egui::Button::new(label)).clicked();
+                        if mijia {
+                            ui.collapsing(crate::tr!("高级设置", "Advanced"), |ui| edit_url(ui, &mut dialog.url));
+                        }
+                        if before != dialog.url {
+                            dialog.loopback_token.clear();
+                            approve = false;
+                        }
                     }
                     SourceKind::Https => {
                         let network = network.as_ref().unwrap();
                         let multiple = network.sources.is_some();
                         if !multiple {
-                            ui.add(egui::TextEdit::singleline(&mut dialog.url)
-                                .char_limit(2048).desired_width(385.0).hint_text("https://"));
+                            let before=dialog.url.clone();
+                            let custom=dialog.translation_ui(ui);
+                            let masked = dialog.url.contains('?');
+                            if custom && (network.user_url || preset.is_empty() || dialog.url != preset) {
+                                ui.add(egui::TextEdit::singleline(&mut dialog.url).password(masked)
+                                    .char_limit(2048).desired_width(385.0).hint_text("https://"));
+                            } else if custom {
+                                ui.label(visible_endpoint(&dialog.url));
+                            }
+                            if dialog.url!=before {
+                                for input in dialog.secrets.values_mut(){input.value.clear();}
+                                dialog.error.clear();dialog.result=None;
+                            }
                         }
-                        settings_hint(ui, &format!("允许的域名 · {}", network.hosts.join("、")));
-                        if let Some(credential) = &network.credential {
-                            ui.label(&credential.label);
-                            ui.add(egui::TextEdit::singleline(&mut dialog.secret)
-                                .password(true).char_limit(2048).desired_width(385.0));
+                        if network.user_url {
+                            if let Some(domain) = network.source_address(dialog.url.trim()).ok()
+                                .and_then(|url| url.host_str().map(str::to_owned))
+                            {
+                                let hint = if network.user_post {
+                                    crate::tr!("每次确认后才向 {} 发送内容，可在发送前查看。", "Review the content before each submission to {}."; domain)
+                                } else if network.credential.is_some() {
+                                    crate::tr!("密钥将发送到 {}", "The key will be sent to {}"; domain)
+                                } else { crate::tr!("将从 {} 读取", "Read from {}"; domain) };
+                                settings_hint(ui, &hint);
+                            }
+                        } else {
+                            settings_hint(ui, &crate::tr!("允许的域名 · {}", "Allowed domains · {}"; network.hosts.join("、")));
                         }
-                        approve = ui.add_enabled((multiple || !dialog.url.trim().is_empty())
-                            && (network.credential.is_none() || !dialog.secret.is_empty()),
-                            egui::Button::new(if multiple { "授权读取这些来源" } else { "授权读取此地址" })).clicked();
+                        if network.allow_private {
+                            settings_control_row(ui, crate::tr!("固定内网 IP（可选）", "Pinned private IP (optional)"), 172., |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut dialog.private_ip).char_limit(45).hint_text("192.168.1.10"))
+                            });
+                            settings_hint(ui, crate::tr!("填写后仅允许连接域名解析出的这个内网地址，并校验 HTTPS 证书。",
+                                "The connection uses this exact private DNS result and verifies the HTTPS certificate."));
+                        }
+                        let chosen=dialog.model.is_none() || !dialog.url.is_empty();
+                        if chosen {
+                            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 245.0).clamp(100.0, 440.0))
+                                .show(ui, |ui| source_credentials_ui(ui, network, &mut dialog));
+                        }
+                        let has_credentials = !dialog.secrets.is_empty();
+                        if chosen && (grant.is_none() || !multiple || has_credentials) {
+                            let label = if grant.is_some() { crate::tr!("更新授权", "Update access") }
+                                else if network.user_post { crate::tr!("授权向此地址提交", "Authorize submissions to this address") }
+                                else if multiple { crate::tr!("授权读取这些来源", "Grant access to these sources") }
+                                else { crate::tr!("授权读取此地址", "Grant access to this address") };
+                            approve = ui.add_enabled((multiple || !dialog.url.trim().is_empty())
+                                && (!network.user_url || network.source_address(dialog.url.trim()).is_ok())
+                                && (network.credential.is_none() || dialog.secrets.get("").is_some_and(|input|
+                                    !input.value.is_empty() || input.stored && network.same_user_destination(grant, &dialog.url)))
+                                && (network.credentials.is_none() || grant.is_none() || dialog.secrets.values().any(|input| input.clear || !input.value.is_empty())),
+                                egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                    .fill(plugin_accent(ui))).clicked();
+                        }
                     }
                 }
                 if !dialog.error.is_empty() {
                     ui.colored_label(warn_color(ui), &dialog.error);
                 }
+                for failure in &source_failures {
+                    ui.colored_label(warn_color(ui), failure);
+                }
                 ui.horizontal(|ui| {
                     if grant.is_some() {
-                        revoke = ui.button("撤销授权").clicked();
+                        revoke = ui.button(crate::tr!("撤销授权", "Revoke access")).clicked();
                     }
-                    close |= ui.button("完成").clicked();
+                    let label = if grant.is_some() || dialog.result.is_some() { crate::tr!("完成", "Done") } else { crate::tr!("取消", "Cancel") };
+                    close |= ui.button(label).clicked();
                 });
                 close
             });
-        let changed = if pick {
-            match crate::system::pick_files_for("选择要授权读取的本地文件", false) {
+        let changed = if let Some(copy)=imported {Some(Ok(Some(copy)))}else if let Some(path)=suggested_file {
+            Some(source_read::grant_file(&path).map(Some))
+        } else if pick {
+            match crate::system::pick_files_for(crate::tr!("选择要授权读取的本地文件", "Choose a local file to authorize"), false) {
                 Ok(paths) => paths.first().map(|path| source_read::grant_file(path).map(Some)),
                 Err(error) => Some(Err(error.to_string())),
             }
         } else if approve {
             Some(match &network {
+                Some(network) if !dialog.private_ip.trim().is_empty() =>
+                    network.private_grant(&dialog.url, &dialog.private_ip).map(Some).map_err(|err| err.to_string()),
                 Some(network) => network.grant(&dialog.url).map(Some).map_err(|err| err.to_string()),
-                None => source_read::grant_url(&dialog.url).map(Some),
+                None if kind == SourceKind::Native => Ok(Some(SourceGrant::Native {
+                    provider: manifest.provider().unwrap(), choice: dialog.choice.clone(),
+                })),
+                None if companion.is_some() && dialog.url==preset=>Ok(companion.map(SourceGrant::Companion)),
+                None => source_read::grant_url(&dialog.url).map(|grant| Some(match grant {
+                    SourceGrant::Loopback(url) if dialog.loopback_bearer || !dialog.loopback_paths.is_empty() => SourceGrant::LoopbackActions {
+                        url, sources: dialog.loopback_paths.clone(), bearer: dialog.loopback_bearer,
+                    },
+                    other => other,
+                })),
             })
         } else if revoke {
             Some(Ok(None))
@@ -1588,25 +2281,45 @@ impl LocalPlugins {
         };
         if let Some(changed) = changed {
             let draft = self.drafts.get(id).cloned();
+            let native_pin = kind == SourceKind::Native && manifest.has_surface(Surface::IslandPinned);
+            dialog.result = None;
             dialog.error = changed.and_then(|grant| {
                 if approve && kind == SourceKind::Https {
-                    self.set_source_grant_with_secret(id, grant, Some(&dialog.secret))
+                    self.set_connection(id, grant, dialog.changes(), dialog.model.as_deref())
+                } else if approve && dialog.loopback_bearer {
+                    self.set_source_secrets(id, grant, BTreeMap::from([(
+                        source_write::SECRET_SLOT.to_owned(), Some(dialog.loopback_token.trim().to_owned())
+                    )]))
                 } else {
                     self.set_source_grant(id, grant)
                 }.map_err(|err| err.to_string())
             }).err().unwrap_or_default();
+            if dialog.error.is_empty() && native_pin {
+                if let Err(error) = self.set_pinned(id, !revoke && dialog.show_pinned) {
+                    dialog.error = error.to_string();
+                }
+            }
             if dialog.error.is_empty() {
-                if let Some(draft) = draft {
+                if let Some(mut draft) = draft {
+                    if approve && dialog.model.is_some() {
+                        draft.insert("model".into(),self.records[id].values["model"].clone());
+                    }
                     self.drafts.insert(id.clone(), draft);
                 }
-                dialog.secret.clear();
+                dialog.login=None;
+                dialog.import=Default::default();
+                dialog.loopback_token.clear();
+                dialog.load_secrets(!revoke);
+                dialog.result = Some(if revoke { crate::tr!("已撤销授权", "Access revoked") } else { crate::tr!("授权成功", "Access granted") });
                 if revoke {
-                    dialog.url = network.and_then(|network| network.url).unwrap_or_default();
+                    dialog.url = preset;
+                    dialog.private_ip.clear();
                 }
             }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         if modal.inner || modal.should_close() {
+            self.native.picker = Default::default();
             ui.data_mut(|data| data.remove::<SourceDialog>(key));
         } else {
             ui.data_mut(|data| data.insert_temp(key, dialog));
@@ -1627,7 +2340,7 @@ impl LocalPlugins {
                 egui::Id::new(("invalid", id)),
                 64.0,
                 egui::CornerRadius::same(6),
-                "无法读取",
+                crate::tr!("无法读取", "Unable to read"),
                 false,
                 || Some(Err(())),
             );
@@ -1639,11 +2352,11 @@ impl LocalPlugins {
                     ui.set_width(info_w);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.add(egui::Label::new(egui::RichText::new(id).size(13.5).strong()).truncate());
-                    settings_hint(ui, "安装记录没有通过检查，已暂停运行");
+                    settings_hint(ui, crate::tr!("安装记录没有通过检查，已暂停运行", "The install record failed validation. The plugin is paused."));
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("移除记录").frame(false)).clicked() {
+                if ui.add(egui::Button::new(crate::tr!("移除记录", "Remove record")).frame(false)).clicked() {
                     self.notice = self
                         .remove_invalid(id)
                         .err()
@@ -1657,8 +2370,8 @@ impl LocalPlugins {
                         .is_some_and(|catalog| catalog.entries.iter().any(|entry| entry.id == id));
                     if listed
                         && ui
-                            .add_enabled(!self.market_busy(), market_button(ui, "重新安装"))
-                            .on_hover_text("从插件集市重新安装，原来的设置不会保留")
+                            .add_enabled(!self.market_busy(), market_button(ui, crate::tr!("重新安装", "Reinstall")))
+                            .on_hover_text(crate::tr!("从插件集市重新安装，原来的设置不会保留", "Reinstall from the market with default settings"))
                             .clicked()
                     {
                         self.notice = self
@@ -1697,18 +2410,23 @@ impl LocalPlugins {
             .show(&ctx, |ui| {
                 ui.set_width(360.0);
                 settings_apply_style(ui);
-                close = settings_modal_title(ui, &format!("卸载「{name}」"));
-                settings_hint(ui, "停止运行并移除插件文件。你的设置和数据怎么处理？");
+                close = settings_modal_title(ui, &crate::tr!("卸载「{name}」", "Uninstall {name}";));
+                settings_hint(ui, crate::tr!("停止运行并移除插件文件。你的设置和数据怎么处理？", "Uninstall stops the plugin and removes its files. Choose what to do with its settings and data."));
                 ui.add_space(4.0);
-                if option_card(ui, "保留数据", "以后重新安装，设置和数据都还在", false) {
+                #[cfg(windows)]
+                if self.records[&id].package.as_ref().is_some_and(|p| p.manifest.has_capability("codex.tasks")) {
+                    settings_hint(ui, crate::tr!("卸载插件会停止共享任务。若要同时断开本机 Codex，请先撤回连接。", "Uninstall stops sharing. To disconnect this computer’s Codex, remove its hooks first."));
+                    codex_connection::controls(ui, &id, true);
+                }
+                if option_card(ui, crate::tr!("保留数据", "Keep data"), crate::tr!("以后重新安装，设置和数据都还在", "Keep settings and data for a future reinstall"), false) {
                     choice = Some(true);
                 }
-                if option_card(ui, "删除数据", "一并删除插件保存的设置和数据，不能恢复", true) {
+                if option_card(ui, crate::tr!("删除数据", "Delete data"), crate::tr!("一并删除插件保存的设置和数据，不能恢复", "Permanently delete plugin settings and data"), true) {
                     choice = Some(false);
                 }
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close |= ui.button("取消").clicked();
+                    close |= ui.button(crate::tr!("取消", "Cancel")).clicked();
                 });
             });
         if let Some(keep) = choice {
@@ -1724,6 +2442,37 @@ impl LocalPlugins {
             self.pending = None;
         } else if close || modal.should_close() {
             self.pending = None;
+        }
+    }
+
+    #[cfg(windows)]
+    fn market_file_update_dialog(&mut self, ui: &egui::Ui) {
+        use crate::extras::{settings_modal_frame, settings_modal_title};
+        let Some((name, version)) = self.market_file_update() else { return };
+        let ctx = ui.ctx();
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("plugin-market-file-update"))
+            .frame(settings_modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(110))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                settings_apply_style(ui);
+                cancel = settings_modal_title(ui, &crate::tr!("更新「{name}」到 {version}", "Update {name} to {version}";));
+                settings_hint(ui, crate::tr!(
+                    "新版新增了读取所选文件的功能。更新会保留原有设置和数据，不会给插件授权读取任何文件。之后可在插件设置里单独选择文件。",
+                    "This version adds the ability to read a selected file. Updating keeps existing settings and data and does not grant access to any file. You can choose a file separately in the plugin settings."
+                ));
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let accept = ui.button(crate::tr!("确认更新", "Update")).clicked();
+                    cancel |= ui.button(crate::tr!("取消", "Cancel")).clicked();
+                    accept
+                }).inner
+            });
+        if cancel || modal.should_close() || modal.inner {
+            self.resolve_market_file_update(modal.inner && !cancel);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint();
         }
     }
 
@@ -1754,30 +2503,30 @@ impl LocalPlugins {
                 ui.set_width(360.0);
                 settings_apply_style(ui);
                 if author.creating() {
-                    close = settings_modal_title(ui, "从模板创建");
+                    close = settings_modal_title(ui, crate::tr!("从模板创建", "Create from template"));
                     author_action = author.form(ui);
                     return;
                 }
-                close = settings_modal_title(ui, "开发者工具");
-                settings_hint(ui, "给插件作者自测用。本地安装的插件不经过集市审核。");
+                close = settings_modal_title(ui, crate::tr!("开发者工具", "Developer tools"));
+                settings_hint(ui, crate::tr!("给插件作者自测用。本地安装的插件不经过集市审核。", "Test plugins locally. Local installs are outside the market review process."));
                 ui.add_space(4.0);
                 author_action = author.menu(ui, &mut watching, &logs);
                 ui.add_space(4.0);
                 local = option_card(
                     ui,
-                    "安装本地插件…",
-                    "选择开发目录里的 plugin.json",
+                    crate::tr!("安装本地插件…", "Install local plugin…"),
+                    crate::tr!("选择开发目录里的 plugin.json", "Select plugin.json from the development folder"),
                     false,
                 );
                 market = option_card(
                     ui,
-                    "导入测试集市目录…",
-                    "选择 catalog.json，导入后集市右上角可以切到「本地测试」",
+                    crate::tr!("导入测试集市目录…", "Import test catalog…"),
+                    crate::tr!("选择 catalog.json，导入后集市右上角可以切到「本地测试」", "Choose catalog.json. Then select Local testing in the market."),
                     false,
                 );
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close |= ui.button("关闭").clicked();
+                    close |= ui.button(crate::tr!("关闭", "Close")).clicked();
                 });
             });
         let mut opened = false;
@@ -1794,13 +2543,13 @@ impl LocalPlugins {
             ctx.request_repaint();
         }
         if local {
-            match crate::system::pick_files_for("选择本地插件的 plugin.json", false) {
+            match crate::system::pick_files_for(crate::tr!("选择本地插件的 plugin.json", "Choose the local plugin.json"), false) {
                 Ok(paths) => {
                     if let Some(path) = paths.first() {
                         self.notice = match self.install(path) {
                             Ok(()) => {
                                 forget_covers(ui);
-                                "已安装。打开开关后开始运行。".into()
+                                crate::tr!("已安装。打开开关后开始运行。", "Installed. Enable the plugin to run it.").into()
                             }
                             Err(e) => e.to_string(),
                         };
@@ -1810,7 +2559,7 @@ impl LocalPlugins {
             }
         }
         if market {
-            match crate::system::pick_files_for("选择测试集市的 catalog.json", false) {
+            match crate::system::pick_files_for(crate::tr!("选择测试集市的 catalog.json", "Choose the test catalog.json"), false) {
                 Ok(paths) => {
                     if let Some(path) = paths.first() {
                         match self.set_market_catalog(path) {
@@ -1836,13 +2585,15 @@ impl LocalPlugins {
 
     #[cfg(all(windows, feature = "sdk-material"))]
     fn request_material(&mut self, ui: &egui::Ui, id: Option<&str>) -> bool {
-        if let Some(id) = id.filter(|id| !self.material_permission_granted(id)) {
-            ui.data_mut(|data| {
-                data.insert_temp(egui::Id::new("settings-material-permission"), id.to_owned())
-            });
-            return false;
+        let Some(id) = id else { return material_changed(ui, self.activate_material(None, false)) };
+        match self.preview_capture_required(id) {
+            Ok(true) if !self.material_permission_granted(id) => {
+                ui.data_mut(|data| data.insert_temp(egui::Id::new("settings-material-permission"), id.to_owned()));
+                false
+            }
+            Ok(_) => material_changed(ui, self.preview_material(id)),
+            Err(error) => material_changed(ui, Err(error)),
         }
-        material_changed(ui, self.activate_material(id, false))
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -1867,21 +2618,21 @@ impl LocalPlugins {
             .show(ctx, |ui| {
                 ui.set_width(360.0);
                 settings_apply_style(ui);
-                close = settings_modal_title(ui, "允许材质读取屏幕画面？");
+                close = settings_modal_title(ui, crate::tr!("允许材质读取屏幕画面？", "Allow the material to capture the screen?"));
                 ui.add(
                     egui::Label::new(egui::RichText::new(&package.manifest.name).strong()).wrap(),
                 );
-                settings_hint(ui, CAPTURE_PERMISSION);
+                settings_hint(ui, capture_permission());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    close |= ui.button("取消").clicked();
-                    allow = ui.button("允许并启用").clicked();
+                    close |= ui.button(crate::tr!("取消", "Cancel")).clicked();
+                    allow = ui.button(crate::tr!("允许预览 20 秒", "Preview for 20s")).clicked();
                 });
             });
         if allow || close || modal.should_close() {
             ui.data_mut(|data| data.remove::<String>(key));
         }
-        allow && material_changed(ui, self.activate_material(Some(&id), true))
+        allow && material_changed(ui, self.preview_material(&id))
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -1896,10 +2647,10 @@ impl LocalPlugins {
             return false;
         }
         ui.separator();
-        let selected = self.selected_material_id().map(str::to_owned);
+        let selected = self.preview_material_id().or_else(|| self.selected_material_id()).map(str::to_owned);
         let mut choice = selected.clone();
         let title = selected.as_deref().map_or_else(
-            || egui::RichText::new("无"),
+            || egui::RichText::new(crate::tr!("无", "None")),
             |id| {
                 material_name(
                     ui,
@@ -1909,13 +2660,13 @@ impl LocalPlugins {
                 )
             },
         );
-        settings_control_row(ui, "材质", 68.0, |ui| {
+        settings_control_row(ui, crate::tr!("材质", "Material"), 68.0, |ui| {
             let combo = egui::ComboBox::from_id_salt("appearance-material")
                 .selected_text(title)
                 .width(ui.available_width().min(220.0))
                 .truncate()
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut choice, None, "无");
+                    ui.selectable_value(&mut choice, None, crate::tr!("无", "None"));
                     for (id, record) in &self.records {
                         if let Some(package) = record.material_package() {
                             ui.selectable_value(
@@ -1938,6 +2689,35 @@ impl LocalPlugins {
         self.confirm_material_permission(ui);
         material_error(ui);
 
+        if let Some(id) = self.preview_material_id().map(str::to_owned) {
+            let name = &self.records[&id].material_package().unwrap().manifest.name;
+            let mut keep = false;
+            let mut cancel = false;
+            let mut restart = false;
+            if let Some(left) = self.preview_seconds().filter(|_| active == Some(&id)) {
+                settings_hint(ui, &crate::tr!("正在预览「{}」，{} 秒后恢复原样。", "Previewing {}. Restoring in {}s."; name, left));
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                ui.horizontal(|ui| {
+                    keep = ui.button(crate::tr!("保留材质", "Keep")).clicked();
+                    cancel = ui.button(crate::tr!("恢复原样", "Restore")).clicked();
+                });
+            } else {
+                settings_hint(ui, if compatibility_enabled {
+                    crate::tr!("准备预览。若未生效，请检查当前皮肤或重启渲染窗口。", "Preparing preview. Check the skin or restart the renderer if needed.")
+                } else {
+                    crate::tr!("预览需要开启兼容渲染（Direct3D 12），重启后可试用 20 秒。", "Enable Direct3D 12 and restart to preview for 20 seconds.")
+                });
+                ui.horizontal(|ui| {
+                    let label = if compatibility_enabled { crate::tr!("重启并预览", "Restart to preview") }
+                        else { crate::tr!("开启并重启", "Enable and restart") };
+                    restart = ui.button(label).clicked() && material_changed(ui,self.stage_material_preview());
+                    cancel = ui.button(crate::tr!("取消预览", "Cancel preview")).clicked();
+                });
+            }
+            if keep { material_changed(ui, self.keep_material_preview()); }
+            if cancel { self.cancel_material_preview(); ui.ctx().request_repaint_of(egui::ViewportId::ROOT); }
+            return restart;
+        }
         let Some(id) = self.selected_material_id().map(str::to_owned) else {
             return false;
         };
@@ -1945,9 +2725,9 @@ impl LocalPlugins {
         if !compatibility_enabled && active != Some(id.as_str()) {
             crate::extras::settings_hint(
                 ui,
-                "材质需要兼容渲染（Direct3D 12），开启后重启岛仔生效。",
+                crate::tr!("材质需要兼容渲染（Direct3D 12），开启后重启岛仔生效。", "Materials require compatibility rendering (Direct3D 12). Enable it and restart Daozai."),
             );
-            restart = ui.button("开启并重启").clicked();
+            restart = ui.button(crate::tr!("开启并重启", "Enable and restart")).clicked();
         }
         let record = &self.records[&id];
         let fields = &record.material_package().unwrap().manifest.settings;
@@ -2028,13 +2808,17 @@ impl LocalPlugins {
     pub(crate) fn settings_destination(&mut self, id: &str) -> Option<usize> {
         let record = self.records.get(id)?;
         let manifest = &record.package.as_ref()?.manifest;
-        self.focus = (record.enabled
-            && (manifest.has_settings() || manifest.has_surface(Surface::IslandPinned)))
+        self.focus = (record.enabled && manifest.has_settings_content())
             .then(|| id.to_owned());
         (record.enabled || manifest.owner != "status").then(|| owner_settings_tab(&manifest.owner))
     }
 
     pub(crate) fn standalone_settings(&mut self, ui: &mut egui::Ui, id: &str) {
+        #[cfg(windows)]
+        if self.native.connect.take().as_deref() == Some(id)
+            && self.records.get(id).is_some_and(|r| r.enabled && r.source_kind().is_some()) {
+            self.open_source_dialog(ui, id);
+        }
         let Some(record) = self.records.get(id) else {
             return;
         };
@@ -2042,20 +2826,20 @@ impl LocalPlugins {
             return;
         };
         if !record.enabled {
-            settings_hint(ui, "插件已停用，可在「插件 → 已安装」启用");
+            settings_hint(ui, crate::tr!("插件已停用，可在「插件 → 已安装」启用", "Plugin disabled. Enable it under Plugins → Installed."));
             return;
         }
         if standalone_settings_page(manifest) {
             let on = !record.status_page_disabled;
             let switch_id = format!("{id}:status-page");
-            let title = format!("启用{}", manifest.name);
+            let title = crate::tr!("启用{}", "Enable {}"; manifest.name);
             let mut switched = false;
             settings_card(ui, |ui| {
                 switched = plugin_setting_switch_row(
                     ui,
                     &switch_id,
                     &title,
-                    "关闭后隐藏岛上功能页并暂停后台",
+                    crate::tr!("关闭后隐藏岛上功能页并暂停后台", "Turning this off hides the page and pauses background updates"),
                     on,
                     false,
                 );
@@ -2071,9 +2855,15 @@ impl LocalPlugins {
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
         } else if record.status_page_disabled {
-            settings_hint(ui, "岛上功能页已关闭，可在「页面管理」开启");
+            settings_hint(ui, crate::tr!("岛上功能页已关闭，可在「页面管理」开启", "Island page hidden. Enable it under Pages."));
         }
-        ui.push_id(id, |ui| self.settings_form(ui, id));
+        #[cfg(windows)]
+        let built_in_controls = id == crate::christmas_desktop::PLUGIN_ID;
+        #[cfg(not(windows))]
+        let built_in_controls = false;
+        if !built_in_controls {
+            ui.push_id(id, |ui| self.settings_form(ui, id));
+        }
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
         }
@@ -2082,20 +2872,13 @@ impl LocalPlugins {
     }
 
     pub(crate) fn status_page_settings(&mut self, ui: &mut egui::Ui, id: &str) -> Option<SettingsNavigation> {
-        let (_, name, _, page_on) = self.status_page_preferences()
+        let (_, name, _, page_on) = self.independent_status_page_preferences()
             .find(|(plugin, _, enabled, _)| *plugin == id && *enabled)?;
         let name = name.to_owned();
         let manifest = &self.records[id].package.as_ref().unwrap().manifest;
-        let status_only = manifest.owner == "status";
-        let standalone = standalone_settings_page(manifest);
-        let configurable = standalone || (!status_only
-            && (manifest.has_settings() || manifest.has_surface(Surface::IslandPinned)));
+        let configurable = standalone_settings_page(manifest);
         let hidden = self.status_page_settings_hidden(id);
-        let description = if status_only {
-            "关闭后隐藏功能页并暂停后台"
-        } else {
-            "控制这个功能页在岛上显示"
-        };
+        let description = crate::tr!("关闭后隐藏功能页并暂停后台", "Turning this off hides the page and pauses background updates");
         ui.vertical(|ui| {
             let (switched, visibility_changed, jumped, settings) = ui.horizontal(|ui| {
                 let open_width = 42.0;
@@ -2114,27 +2897,27 @@ impl LocalPlugins {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
                         ui.scope(|ui| {
-                            let badge_width = if standalone { 0.0 } else { 44.0 };
+                            let badge_width = if configurable { 0.0 } else { 44.0 };
                             ui.set_max_width((ui.available_width() - badge_width).max(0.0));
                             let title = egui::RichText::new(name.as_str()).size(13.0)
                                 .color(color(ui.ctx(), Color32::WHITE, Color32::from_rgb(30, 34, 41)));
                             ui.add(egui::Label::new(title).truncate()).on_hover_text(name.as_str());
                         });
-                        if !standalone { plugin_tag(ui); }
+                        if !configurable { plugin_tag(ui); }
                     });
                     let hint = egui::RichText::new(description).size(11.5)
                         .color(color(ui.ctx(), Color32::from_gray(185), Color32::from_gray(82)));
                     ui.add(egui::Label::new(hint).truncate()).on_hover_text(description);
                 });
-                let jumped = action(ui, "打开", open_width, page_on);
+                let jumped = action(ui, crate::tr!("打开", "Open"), open_width, page_on);
                 let switched = plugin_switch_sized(ui, id, page_on, &name, egui::vec2(SETTINGS_SWITCH_W, 20.0));
-                let visibility_changed = if standalone {
+                let visibility_changed = if configurable {
                     page_visibility_action(ui, page_on, hidden, true)
                 } else {
                     ui.allocate_space(egui::vec2(PAGE_VISIBILITY_ACTION_WIDTH, 26.0));
                     false
                 };
-                let settings = action(ui, "设置 ›", settings_width, configurable);
+                let settings = action(ui, crate::tr!("设置 ›", "Settings ›"), settings_width, configurable);
                 (switched, visibility_changed, jumped, settings)
             }).inner;
             let change = if switched { Some((!page_on, false)) }
@@ -2168,8 +2951,7 @@ impl LocalPlugins {
             .filter(|(_, r)| {
                 r.enabled
                     && r.package.as_ref().is_some_and(|p| {
-                        p.manifest.owner == owner
-                            && (p.manifest.has_settings() || p.manifest.has_surface(Surface::IslandPinned))
+                        p.manifest.owner == owner && p.manifest.has_settings_content()
                     })
             })
             .map(|(id, _)| id.clone())
@@ -2183,16 +2965,39 @@ impl LocalPlugins {
             ui.push_id(&id, |ui| {
                 let card = ui.scope(|ui| {
                     ui.add_space(6.0);
-                    let header = ui.horizontal(|ui| {
-                        ui.strong(&self.records[&id].package.as_ref().unwrap().manifest.name);
-                        plugin_tag(ui);
+                    let collapsible = id == "daozai.days";
+                    let fold = ui.make_persistent_id("owner-settings-expanded");
+                    let focused = self.focus.as_deref() == Some(&id);
+                    let mut open = !collapsible || focused
+                        || ui.data(|data| data.get_temp::<bool>(fold)).unwrap_or(false);
+                    let header = ui.scope(|ui| {
+                        let mut draw = |ui: &mut egui::Ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&self.records[&id].package.as_ref().unwrap().manifest.name);
+                                plugin_tag(ui);
+                                if collapsible {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button(if open { "收起" } else { crate::tr!("展开设置", "Show settings") }).clicked() {
+                                            open = !open;
+                                        }
+                                    });
+                                }
+                            });
+                        };
+                        if collapsible { settings_card(ui, draw); }
+                        else { draw(ui); }
                     }).response;
-                    if self.focus.as_deref() == Some(&id) {
+                    if focused {
                         header.scroll_to_me(Some(egui::Align::Min));
                         self.focus = None;
                         ui.data_mut(|data| data.insert_temp(flash_id, (id.clone(), now)));
                     }
-                    self.settings_form(ui, &id);
+                    if collapsible {
+                        ui.data_mut(|data| data.insert_temp(fold, open));
+                    }
+                    if open {
+                        self.settings_form(ui, &id);
+                    }
                 });
                 let flash = ui
                     .data(|data| data.get_temp::<(String, f64)>(flash_id))
@@ -2224,20 +3029,116 @@ impl LocalPlugins {
 
     fn settings_form(&mut self, ui: &mut egui::Ui, id: &str) {
         let record = &self.records[id];
-        let manifest = &record.package.as_ref().unwrap().manifest;
+        let package = record.package.as_ref().unwrap();
+        let manifest = &package.manifest;
+        #[cfg(windows)]
+        if let Some(state)=self.guide_health(id){settings_hint(ui,&state);}
+        #[cfg(windows)]
+        if record.enabled && !record.market_revoked && manifest.has_capability("notice")
+            && manifest.provider()!=Some(native_source::Provider::Wechat) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(crate::tr!("测试提醒","Test alert")).clicked() {
+                    self.interactions.test_notice=Some(id.to_owned());
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+                ui.small(crate::tr!("没有看到提醒？请检查「提醒」中的总开关。","If no alert appears, check Enable Alerts."));
+            });
+        }
+        let settings = manifest.settings.clone();
         let has_settings = manifest.has_settings();
         let supports_pinned = self.pinned_name(id).is_some();
+        #[cfg(windows)]
+        let device_use = manifest.declares_device_use().then(|| self.device_use_granted(id));
+        #[cfg(windows)]
+        let supports_codex_reader = manifest.supports_codex_reader();
+        let codex_tasks = manifest.has_capability("codex.tasks").then(|| self.codex_tasks_granted(id));
+        #[cfg(windows)]
+        let selection = manifest.has_capability("selection.read").then_some(record.selection_shortcut);
         let standalone = standalone_settings_page(manifest);
+        let quota_access = manifest.has_capability("quota.read").then(|| record.quota_accounts.clone());
+        #[cfg(windows)]
+        let local_apps = manifest.has_capability("apps.launch").then(|| record.launch_apps.clone());
         let grouped = id == "daozai.days" || standalone;
         let mut sections = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut advanced = Vec::new();
         for field in &manifest.settings {
-            sections.entry(settings_section(id, &field.key)).or_default().push(field);
+            if id == "fst.screen-time" && field.key == "classify_url"
+                && manifest.permissions.get("source.read").and_then(Value::as_str)==Some("system.screen-time") {
+                continue;
+            }
+            if manifest.setup.as_ref().is_some_and(|s| s.advanced.contains(&field.key)) {
+                advanced.push(field);
+            } else {
+                sections.entry(settings_section(id, &field.key)).or_default().push(field);
+            }
         }
         let drafts = self.drafts.entry(id.to_owned()).or_insert_with(|| record.values.clone());
         let mut submit = false;
         #[cfg(windows)]
         let mut authorize = false;
-        for ((_, heading), fields) in sections {
+        #[cfg(windows)]
+        let mijia = companion::Service::download_for(manifest) == Some(companion::Service::Mijia);
+        #[cfg(windows)]
+        let mut source_card = |ui: &mut egui::Ui, drafts: &mut Values| {
+            settings_label(ui, crate::tr!("数据来源", "Data source"));
+            settings_card(ui, |ui| {
+                let label = if manifest.supports_codex_reader() {crate::tr!("统计助手（可选）", "Usage helper (optional)")}
+                    else if let Some(source) = &manifest.attribution {source.label.as_str()}
+                    else if mijia {crate::tr!("读取状态、控制设备和场景", "Read status, control devices and run scenes")}
+                    else if !manifest.write_sources.is_empty() {crate::tr!("本机数据与操作", "Local data and actions")}
+                    else if manifest.https_post() {crate::tr!("发送内容", "Submit content")}
+                    else {crate::tr!("只读数据源", "Read-only data sources")};
+                ui.horizontal(|ui| {
+                    if let Some(url) = manifest.attribution.as_ref().and_then(|source| source.url.as_deref()) {
+                        ui.hyperlink_to(label, url);
+                    } else {
+                        ui.label(label);
+                    }
+                    if record.source_grant().is_some() {
+                        ui.colored_label(ok_color(ui), crate::tr!("已授权", "Authorized"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        authorize = ui.button(if record.source_grant().is_some() {
+                            crate::tr!("管理授权", "Manage access")
+                        } else {
+                            crate::tr!("连接", "Connect")
+                        }).clicked();
+                    });
+                });
+                if mijia {
+                    settings_hint(ui, if record.source_grant().is_some() {
+                        crate::tr!("重新配对时，在米家桥接中复制新配对码，再点「管理授权」。", "To pair again, copy a new code from the Mi Home bridge and select Manage access.")
+                    } else {
+                        crate::tr!("点「连接」下载桥接，解压后运行 MijiaBridge.exe。扫码登录或体验演示后，点「复制配对码」，回到岛仔粘贴并授权。", "Select Connect to download the bridge. Extract and run MijiaBridge.exe. Sign in by QR code or try the demo, then copy the pairing code and paste it in Daozai to authorize.")
+                    });
+                }
+                if record.source_grant().is_some() && record.network().is_some() {
+                    match self.source_fetch.get(id) {
+                        Some(fetch) if fetch.last_success.is_some() => {
+                            let time = fetch.last_success.as_ref().unwrap();
+                            settings_hint(ui, &crate::tr!("最近成功读取 {}", "Last read {}"; time.format("%m-%d %H:%M")));
+                        }
+                        Some(_) => { ui.colored_label(warn_color(ui), crate::tr!("暂未取到数据", "No data received yet")); }
+                        None if record.enabled && !record.status_page_disabled => settings_hint(ui, crate::tr!("等待读取", "Waiting for data")),
+                        None => {}
+                    }
+                }
+                if let Some(min) = record.network().and_then(|network| network.min_refresh_seconds) {
+                    ui.separator();
+                    let draft = drafts.entry(source_https::REFRESH_FIELD.into())
+                        .or_insert_with(|| record.refresh_interval().as_secs().to_string());
+                    let mut seconds = draft.parse::<u32>().unwrap_or(min);
+                    settings_control_row(ui, crate::tr!("刷新间隔", "Refresh interval"), 80., |ui| {
+                        ui.add_sized([105.0, 27.0], egui::DragValue::new(&mut seconds)
+                            .range(min..=source_https::MAX_REFRESH_SECONDS).suffix(crate::tr!(" 秒", " sec")))
+                    });
+                    *draft = seconds.to_string();
+                }
+            });
+        };
+        #[cfg(windows)]
+        if mijia { source_card(ui, drafts); }
+        for ((section, heading), fields) in sections {
             if grouped {
                 settings_label(ui, heading);
             }
@@ -2246,65 +3147,142 @@ impl LocalPlugins {
                     if grouped && index > 0 {
                         ui.separator();
                     }
-                    let value = drafts.entry(field.key.clone()).or_insert_with(|| field.default.clone());
-                    submit |= script_settings_ui::field_row(ui, id, field, value);
+                    if id == "daozai.days" && field.key == "pinned_day" {
+                        let days = drafts.get("days").and_then(|value| serde_json::from_str::<Vec<Values>>(value).ok())
+                            .unwrap_or_default();
+                        let value = drafts.entry(field.key.clone()).or_insert_with(|| field.default.clone());
+                        script_settings_ui::day_pin_row(ui, field, value, &days);
+                    } else {
+                        let value = drafts.entry(field.key.clone()).or_insert_with(|| field.default.clone());
+                        script_settings_ui::suggestions(ui, manifest, &field.key, value);
+                        submit |= script_settings_ui::field_row(ui, id, field, value);
+                    }
                 }
-                match (id, heading) {
-                    ("daozai.gold", "价格提醒") => settings_hint(ui, "提醒价填 0 时关闭该提醒"),
-                    ("daozai.live-pay", "薪资与班次") => settings_hint(ui, "月薪填 0 表示未设置"),
+                match (id, section) {
+                    ("daozai.gold", 2) => settings_hint(ui, crate::tr!("提醒价填 0 时关闭该提醒", "Enter 0 to turn off the alert")),
+                    ("daozai.live-pay", 1) => settings_hint(ui, crate::tr!("月薪填 0 表示未设置", "Enter 0 to leave monthly pay unset")),
                     _ => {}
                 }
             });
         }
-        #[cfg(windows)]
-        if record.source_kind().is_some() {
-            settings_label(ui, "数据来源");
-            settings_card(ui, |ui| {
-                let label = manifest.attribution.as_ref().map_or("只读数据源", |source| source.label.as_str());
-                ui.horizontal(|ui| {
-                    if let Some(url) = manifest.attribution.as_ref().and_then(|source| source.url.as_deref()) {
-                        ui.hyperlink_to(label, url);
-                    } else {
-                        ui.label(label);
-                    }
-                    if record.source_grant().is_some() {
-                        settings_hint(ui, "已授权");
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        authorize = ui.button(if record.source_grant().is_some() {
-                            "管理授权"
-                        } else {
-                            "授权数据源"
-                        }).clicked();
-                    });
-                });
-                if let Some(min) = record.network().and_then(|network| network.min_refresh_seconds) {
-                    ui.separator();
-                    let draft = drafts.entry(source_https::REFRESH_FIELD.into())
-                        .or_insert_with(|| record.refresh_interval().as_secs().to_string());
-                    let mut seconds = draft.parse::<u32>().unwrap_or(min);
-                    settings_control_row(ui, "刷新间隔", 80., |ui| {
-                        ui.add_sized([105.0, 27.0], egui::DragValue::new(&mut seconds)
-                            .range(min..=source_https::MAX_REFRESH_SECONDS).suffix(" 秒"))
-                    });
-                    *draft = seconds.to_string();
+        if !advanced.is_empty() {
+            ui.collapsing(crate::tr!("高级设置","Advanced"),|ui| {
+                for field in advanced {
+                    let value = drafts.entry(field.key.clone()).or_insert_with(||field.default.clone());
+                    submit |= script_settings_ui::field_row(ui,id,field,value);
                 }
             });
         }
+        if manifest.settings_info.is_some() {
+            settings_card(ui, |ui| {
+                // 1.5.4 附带的说明仍指向旧授权入口，保留原文供展开查看。
+                #[cfg(windows)]
+                if mijia && manifest.version == "1.5.4"
+                    && package.data.get("guide.json").is_some_and(|s| s.contains("「授权数据源」")) {
+                    settings_info::folding_section(ui, crate::tr!("插件附带说明（旧版入口）", "Plugin guide (older controls)"), true, |ui| settings_info::show(ui, package));
+                    return;
+                }
+                settings_info::show(ui, package);
+            });
+        }
+        #[cfg(windows)]
+        if !mijia && record.source_kind().is_some() { source_card(ui, drafts); }
         #[cfg(windows)]
         if authorize {
             self.open_source_dialog(ui, id);
         }
+        #[cfg(windows)]
+        if device_use.is_some() || codex_tasks.is_some() || selection.is_some() {
+            settings_label(ui, crate::tr!("插件授权", "Plugin permissions"));
+            settings_card(ui, |ui| {
+                if let Some(granted) = device_use {
+                    if plugin_setting_switch_row(ui, "device-use-grant", crate::tr!("设备占用", "Device activity"),
+                        crate::tr!("申请读取摄像头和麦克风的占用状态及应用名称。", "Request camera and microphone usage and app names."), granted, true)
+                    {
+                        if let Err(error) = self.set_device_use_grant(id, !granted) {
+                            self.notice = error.to_string();
+                        }
+                    }
+                }
+                if let Some(granted) = codex_tasks {
+                    if device_use.is_some() { ui.separator(); }
+                    if plugin_setting_switch_row(ui, "codex-tasks-grant", crate::tr!("Codex 任务", "Codex tasks"),
+                        if supports_codex_reader{crate::tr!("共享任务摘要。开启后停止读取统计助手。","Share task summaries and stop reading the usage helper.")}
+                        else {crate::tr!("读取本机任务摘要，可在此撤回授权。", "Share local task summaries. Revoke here at any time.")}, granted, true)
+                    {
+                        if let Err(error) = self.set_codex_tasks_grant(id, !granted) {
+                            self.notice = error.to_string();
+                        }
+                    }
+                    #[cfg(windows)]
+                    codex_connection::controls(ui, id, false);
+                }
+                if let Some(shortcut) = selection {
+                    if device_use.is_some() || codex_tasks.is_some() { ui.separator(); }
+                    self.selection_permission(ui, id, shortcut);
+                }
+            });
+        }
+        if let Some(grants) = quota_access {
+            settings_label(ui, crate::tr!("AI 额度读取权限", "AI quota access"));
+            let accounts: Vec<_> = self.quota_accounts.iter().map(|share| (share.id.clone(), share.name.clone())).collect();
+            settings_card(ui, |ui| {
+                if accounts.is_empty() {
+                    settings_hint(ui, crate::tr!("请先在 AI 额度里添加账号。", "Add an account in AI Usage first."));
+                }
+                for (account, name) in &accounts {
+                    let granted = grants.contains(account);
+                    if plugin_setting_switch_row(ui, account, name,
+                        crate::tr!("共享此账号的只读额度快照", "Share this account's read-only quota snapshot"), granted, true)
+                    {
+                        if let Err(error) = self.set_quota_share(id, account, !granted) {
+                            self.notice = error.to_string();
+                        }
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            });
+        }
+        #[cfg(windows)]
+        if let Some(apps) = local_apps {
+            settings_label(ui, crate::tr!("本机应用授权", "Local app access"));
+            settings_card(ui, |ui| {
+                settings_hint(ui, crate::tr!("插件内点击可启动以下应用。启动参数由系统默认处理。",
+                    "Clicks in this plugin can open the apps below with their default launch behavior."));
+                for (key, app) in &apps {
+                    ui.push_id(key, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(&app.name).on_hover_text(app.target.to_string_lossy());
+                            if ui.button(crate::tr!("撤销", "Revoke")).clicked() {
+                                if let Err(error) = self.set_launch_app(id, None, Some(key)) {
+                                    self.notice = error.to_string();
+                                }
+                            }
+                        });
+                    });
+                }
+                if ui.add_enabled(apps.len() < super::plugin_apps::MAX_LAUNCH_APPS, egui::Button::new(crate::tr!("添加应用", "Add app"))).clicked() {
+                    match crate::system::pick_plugin_app() {
+                        Ok(Some(path)) => if let Err(error) = self.set_launch_app(id, Some(&path), None) {
+                            self.notice = error.to_string();
+                        },
+                        Ok(None) => {}
+                        Err(error) => self.notice = error.to_string(),
+                    }
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+        }
         if supports_pinned {
-            settings_label(ui, "岛上常驻");
+            settings_label(ui, crate::tr!("岛上常驻", "Pin on island"));
             settings_card(ui, |ui| self.pinned_toggle(ui, id, !standalone));
         }
         if has_settings {
             ui.add_space(4.0);
-            let notice_id = ui.make_persistent_id("plugin-save-result");
+            let notice_id = ui.make_persistent_id(("plugin-save-result", id));
             let save = ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let save = ui.add(egui::Button::new(egui::RichText::new("保存设置").color(Color32::WHITE))
+                    let save = ui.add(egui::Button::new(egui::RichText::new(crate::tr!("保存设置", "Save settings")).color(Color32::WHITE))
                         .fill(plugin_accent(ui)).min_size(egui::vec2(86.0, 30.0)));
                     if let Some(notice) = ui.data(|data| data.get_temp::<String>(notice_id)) {
                         settings_hint(ui, &notice);
@@ -2314,42 +3292,77 @@ impl LocalPlugins {
             }).inner;
             if save || submit {
                 let values = self.drafts[id].clone();
+                let invalid = script_settings::invalid_setting(&settings, &values)
+                    .map(|(field, _)| field.key.clone());
                 let notice = match self.save(id, values) {
                     Ok(()) => {
                         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                        "设置已保存".to_owned()
+                        crate::tr!("设置已保存", "Settings saved").to_owned()
                     }
                     Err(error) => error.to_string(),
                 };
+                if let Some(key) = invalid {
+                    ui.data_mut(|data| data.insert_temp(
+                        egui::Id::new(("plugin-setting-scroll", id, key.as_str())), true));
+                }
                 ui.data_mut(|data| data.insert_temp(notice_id, notice));
             }
         }
     }
 
-    fn pinned_toggle(&mut self, ui: &mut egui::Ui, id: &str, tagged: bool) {
-        let enabled = self.pinned.order.iter().any(|item| item == id);
-        if plugin_setting_switch_row(ui, &format!("{id}:pinned"), "在岛上常驻显示", "岛收起时显示", enabled, tagged) {
-            if let Err(error) = self.set_pinned(id, !enabled) { self.notice = error.to_string(); }
+    #[cfg(windows)]
+    fn selection_permission(&mut self, ui: &mut egui::Ui, id: &str, shortcut: Option<plugin_selection::Shortcut>) {
+        let mut chosen = shortcut;
+        if plugin_setting_switch_row(ui, "selection-grant", crate::tr!("快捷键读取选区", "Read selection on shortcut"),
+            crate::tr!("按下指定的全局快捷键时，将前台应用的选中文字发送给此插件。",
+                "Send selected text from the foreground app to this plugin when you press the chosen global shortcut."),
+            shortcut.is_some(), true)
+        {
+            chosen = shortcut.is_none().then(plugin_selection::Shortcut::default);
+        }
+        if let Some(mut key) = chosen {
+            settings_control_row(ui, crate::tr!("全局快捷键", "Global shortcut"), 80., |ui| {
+                egui::ComboBox::from_id_salt("selection-shortcut").selected_text(key.label()).show_ui(ui, |ui| {
+                    for option in plugin_selection::Shortcut::ALL {
+                        ui.selectable_value(&mut key, option, option.label());
+                    }
+                }).response
+            });
+            chosen = Some(key);
+            if key == plugin_selection::Shortcut::CtrlTab {
+                settings_hint(ui, crate::tr!("生效时会占用其他应用的 Ctrl+Tab。", "While active, this takes Ctrl+Tab from other apps."));
+            }
+            if self.selection.conflicts(id, key) {
+                settings_hint(ui, crate::tr!("无法注册快捷键，请换一个组合，或释放占用后重新授权。",
+                    "Couldn't register the shortcut. Choose a different combination or free it and enable access again."));
+            }
+        }
+        if shortcut != chosen {
+            if let Err(error) = self.set_selection_shortcut(id, chosen) {
+                self.notice = error.to_string();
+            }
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
-    pub(crate) fn pinned_order_settings(&mut self, ui: &mut egui::Ui) {
-        if self.pinned.order.is_empty() { return; }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| { ui.strong("岛上常驻插件"); plugin_tag(ui); });
-        let order = self.pinned.order.clone();
-        for (index, id) in order.iter().enumerate() {
-            ui.push_id(id, |ui| ui.horizontal(|ui| {
-                ui.label(self.pinned_name(id).unwrap_or(id));
-                let earlier = ui.add_enabled(index > 0, egui::Button::new("上移")).clicked();
-                let later = ui.add_enabled(index + 1 < order.len(), egui::Button::new("下移")).clicked();
-                if earlier || later {
-                    let target = if earlier { index - 1 } else { index + 1 };
-                    if let Err(error) = self.move_pinned(index, target) { self.notice = error.to_string(); }
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-            }));
+    fn pinned_toggle(&mut self, ui: &mut egui::Ui, id: &str, tagged: bool) {
+        let enabled = self.pinned.order.iter().any(|item| item == id);
+        if plugin_setting_switch_row(ui, &format!("{id}:pinned"), crate::tr!("在岛上常驻显示", "Pin on the island"), crate::tr!("岛收起时显示", "Show when the island is collapsed"), enabled, tagged) {
+            if let Err(error) = self.set_pinned(id, !enabled) { self.notice = error.to_string(); }
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn first_use_diagnostics_hide_endpoint_secrets_and_explain_auth() {
+    assert_eq!(visible_endpoint("https://user:secret@example.org:443/token-piece?a=secret#part"),"https://example.org");
+    assert_eq!(visible_endpoint("http://127.0.0.1:1245/private"),"http://127.0.0.1:1245");
+    assert!(!visible_endpoint("broken-secret").contains("secret"));
+    for code in [401,403,429,503] {
+        let text = source_https::SourceFailure::HttpStatus(code).description();
+        assert!(text.contains(&code.to_string()));
+        assert!(text.contains('，') || text.contains(',') || text.contains('·'), "{text}");
     }
 }

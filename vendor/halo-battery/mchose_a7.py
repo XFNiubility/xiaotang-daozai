@@ -1,4 +1,4 @@
-"""仅在 A7 V3 Ultra+ 自身刚产生鼠标输入时采集电量。"""
+"""使用 MC 控制通道的迈从鼠标仅在自身刚产生输入时读取电量。"""
 
 import threading
 import time
@@ -6,10 +6,10 @@ import time
 from mouse_activity import MouseActivity
 from providers import mchose
 from providers.base import DeviceStatus, Provider
+from win_hid import MCHOSE_MOUSE_1018_NAMES
 
 
 PID = 0x1018
-PRODUCT = "mchose a7 v3 ultra+"
 CONTROL = (2, 0xFF01, 0x0001)
 ACTIVE_WINDOW = 0.25
 REFRESH_INTERVAL = 60.0
@@ -28,6 +28,9 @@ def product_name(row):
 class MchoseA7Provider(Provider):
     name = "mchose_a7_v3_ultra_plus"
     poll_on_activity = True
+    receiver_pid = PID
+    product_names = MCHOSE_MOUSE_1018_NAMES
+    parse_info = staticmethod(mchose.parse_mc_info)
 
     def __init__(self):
         self.activity = None
@@ -68,10 +71,10 @@ class MchoseA7Provider(Provider):
 
     def poll(self):
         hid = mchose.hid
-        rows = hid.enumerate(mchose.NEW_VID, PID)
+        rows = hid.enumerate(mchose.NEW_VID, self.receiver_pid)
         controls = control_collections(rows)
-        if (len(controls) != 1 or product_name(controls[0]) != PRODUCT
-                or controls[0].get("mc_report_verified") is not True):
+        name = self.product_names.get(product_name(controls[0])) if len(controls) == 1 else None
+        if name is None or controls[0].get("mc_report_verified") is not True:
             self._bind(frozenset())
             self._sample = None
             return []
@@ -86,7 +89,7 @@ class MchoseA7Provider(Provider):
         if self._sample is None:
             return []
         level, charging, measured = self._sample
-        return [DeviceStatus(self.name, "迈从 A7 V3 Ultra+", level, charging,
+        return [DeviceStatus(self.name, name, level, charging,
                              source=self.name, kind="mouse", ui_params={"daozai_observed": measured})]
 
     def _read(self, path, deadline):
@@ -118,10 +121,33 @@ class MchoseA7Provider(Provider):
                 reply = device.read(mchose.MC_LEN, remaining)
                 if not reply:
                     return
-                if (reading := mchose.parse_mc_info(reply)) is not None:
+                if (reading := self.parse_info(reply)) is not None:
                     self._sample = (*reading, time.monotonic())
                     return
         except (OSError, ValueError):
             return
         finally:
             device.close()
+
+
+class MchoseA7AlternateProvider(MchoseA7Provider):
+    name = "mchose_a7_v3_ultra_plus_1014"
+    receiver_pid = 0x1014
+
+
+class MchoseV7Provider(MchoseA7Provider):
+    # 与 1018 共用 M HUB 的 0900 查询；仅在对应鼠标活动后读取，不打断休眠。
+    name = "mchose_v7_pro"
+    receiver_pid = 0x101D
+    product_names = {"mchose v7 pro": "迈从 V7 Pro"}
+
+    @staticmethod
+    def parse_info(reply):
+        payload = mchose.mc_payload(reply)
+        if not payload or len(payload) < 13 or payload[10] != 1:
+            return
+        # 403E 的 02 仅表示无线已充满，不能泛化到同编号的其他固件。
+        if (len(payload) == 16 and payload[:4] == b"\x37\x38\x3e\x40"
+                and reply[6:8] == b"\0\0" and payload[11:13] == b"\x02\x64"):
+            return 100, False
+        return mchose.parse_mc_info(reply)

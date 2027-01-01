@@ -39,6 +39,11 @@ pub static CONTROL_DROPPED:AtomicUsize=AtomicUsize::new(0);
 pub static TEXTURES:AtomicUsize=AtomicUsize::new(0);
 pub static TEXTURE_BYTES:AtomicUsize=AtomicUsize::new(0);
 pub static GALLEYS:AtomicUsize=AtomicUsize::new(0);
+/// 兼容渲染时 wgpu 显存分配器的报告：已用字节、预留字节、分配数、内存块数。全为 0 表示没有报告。
+/// 进程内存上涨而这几项不变时，说明增长不在 wgpu 自己的分配里，而在图形驱动或系统组件里。
+pub static GPU_ALLOCATOR:[AtomicUsize;4]=[const{AtomicUsize::new(0)};4];
+/// DXGI 按进程统计的显存与共享内存占用（字节），含驱动内部分配。
+pub static GPU_SEGMENTS:[AtomicUsize;2]=[const{AtomicUsize::new(0)};2];
 /// 主界面画了多少帧（每次采样后清零）：闲置时本应很低，持续接近 60 帧/秒说明有东西在空转重绘。
 pub static FRAMES:AtomicUsize=AtomicUsize::new(0);
 /// 本帧插件定时、结果回收和提醒的耗时（微秒），慢帧记录分段用。
@@ -78,6 +83,21 @@ impl Guard {
 pub static GUARD:Guard=Guard::new();
 
 #[cfg(windows)]
+fn process_thread_count()->Option<u32>{
+    use windows::Win32::System::{Diagnostics::ProcessSnapshotting::*,Threading::GetCurrentProcess};
+    // 只取本进程的线程 ID，不采集上下文、句柄或内存。
+    unsafe {
+        let process=GetCurrentProcess();
+        let mut snapshot=HPSS::default();
+        if PssCaptureSnapshot(process,PSS_CAPTURE_THREADS,0,&mut snapshot)!=0{return None;}
+        let mut info=PSS_THREAD_INFORMATION::default();
+        let status=PssQuerySnapshot(snapshot,PSS_QUERY_THREAD_INFORMATION,std::ptr::addr_of_mut!(info).cast(),std::mem::size_of_val(&info)as u32);
+        PssFreeSnapshot(process,snapshot);
+        (status==0 && info.ThreadsCaptured>0).then_some(info.ThreadsCaptured)
+    }
+}
+
+#[cfg(windows)]
 pub fn snapshot()->Option<Snapshot>{
     use std::ffi::c_void;
     #[repr(C)] #[derive(Default)]
@@ -98,6 +118,9 @@ pub fn snapshot()->Option<Snapshot>{
     unsafe {
         let mut memory=Memory{size:std::mem::size_of::<Memory>()as u32,..Default::default()};let mut handles=0;
         if K32GetProcessMemoryInfo(GetCurrentProcess(),&mut memory,memory.size)==0 || GetProcessHandleCount(GetCurrentProcess(),&mut handles)==0{return None;}
+        if let Some(threads)=process_thread_count() {
+            return Some(Snapshot{private_bytes:memory.private,working_bytes:memory.working,handles,threads});
+        }
         let snapshot=CreateToolhelp32Snapshot(4,0);if snapshot as isize == -1{return None;}
         let mut entry=Thread{size:std::mem::size_of::<Thread>()as u32,..Default::default()};let mut threads=0;
         let mut valid=Thread32First(snapshot,&mut entry);
@@ -147,22 +170,84 @@ fn record(value:Snapshot)->String {
     if timeout+outdated+lost+oom+other+submitted>0 {
         let _=write!(line," wgpu_skipped={} wgpu_surface_timeout={timeout} wgpu_surface_outdated={outdated} wgpu_surface_lost={lost} wgpu_surface_oom={oom} wgpu_surface_other={other} wgpu_skip_submit={submitted}",timeout+outdated+lost+oom+other);
     }
+    #[cfg(windows)]
+    {
+        let (created,reused)=wgpu::hal::dx12::upload_buffer_stats();
+        if created+reused>0 {
+            let _=write!(line," dx12_upload_created={created} dx12_upload_reused={reused}");
+        }
+    }
     for lane in [&POLLER,&ARTWORK,&COVER,&LYRICS,&NATIVE_LYRICS,&CONTROL,&VOLUME,&ASYNC,&ASYNC_ARTWORK,&MONITOR] {
         let _=write!(line," {}={}/{}/{}/{}",lane.name,lane.active(),lane.limit,lane.started.load(Ordering::Relaxed),lane.denied.load(Ordering::Relaxed));
     }
+    let [allocated,reserved,allocations,blocks]=GPU_ALLOCATOR.each_ref().map(|value|value.load(Ordering::Relaxed));
+    if reserved>0 {
+        let _=write!(line," gpu_allocated={allocated} gpu_reserved={reserved} gpu_allocations={allocations} gpu_blocks={blocks}");
+    }
+    let [local,shared]=GPU_SEGMENTS.each_ref().map(|value|value.load(Ordering::Relaxed));
+    if local+shared>0 {let _=write!(line," gpu_local={local} gpu_shared={shared}");}
     line.push('\n');line
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct HeapRelease {
+    pending:bool,
+    last:Option<(Instant,usize)>,
+}
+#[cfg(windows)]
+impl HeapRelease {
+    fn due(&mut self, now:Instant, busy:bool, bytes:usize)->bool {
+        if busy {self.pending=true;return false;}
+        if let Some((at,baseline))=&mut self.last {
+            // 回收效果在下一次采样才看得到，避免用回收前的峰值判断后续增长。
+            *baseline=(*baseline).min(bytes);
+            if now.saturating_duration_since(*at)<Duration::from_secs(60) ||
+                !self.pending && bytes.saturating_sub(*baseline)<8*1024*1024 {return false;}
+        }
+        self.pending=false;
+        self.last=Some((now,bytes));
+        true
+    }
+}
+
+#[cfg(windows)]
+fn release_unused_heap() {
+    use windows::Win32::System::{Memory::{HeapSetInformation,HeapOptimizeResources},
+        SystemServices::{HEAP_OPTIMIZE_RESOURCES_INFORMATION,HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION}};
+    // 仅回收堆中已空闲的页，保留正在使用的窗口和绘制资源。
+    let info=HEAP_OPTIMIZE_RESOURCES_INFORMATION{Version:HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,Flags:0};
+    unsafe{let _=HeapSetInformation(None,HeapOptimizeResources,Some(std::ptr::addr_of!(info).cast()),std::mem::size_of_val(&info));}
+}
+
 /// 持有期间每 30 秒采样；销毁后唤醒退出，不让界面等待后台线程。
-pub struct Monitor { _stop:std::sync::mpsc::Sender<()> }
+pub struct Monitor {
+    _stop:std::sync::mpsc::Sender<()>,
+    #[cfg(windows)]
+    busy:std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 impl Monitor {
+    #[cfg(windows)]
+    pub fn mark_busy(&self){self.busy.store(true,Ordering::Release);}
+
     pub fn start(directory:PathBuf)->Option<Self>{
         let (stop,rx)=std::sync::mpsc::channel();
+        #[cfg(windows)]
+        let busy=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(windows)]
+        let activity=busy.clone();
         MONITOR.spawn(move||{
+            #[cfg(windows)]
+            let mut heap=HeapRelease::default();
             loop {
                 // 正常时 30 秒采样一次；一旦异常改为 5 秒，尽早熔断，避免像线程每秒暴涨时那样拖到几十 GB。
                 let mut interval=Duration::from_secs(30);
                 if let Some(value)=snapshot(){
+                    // 等一个完整的空闲采样周期，避开展开、设置和其他交互。
+                    #[cfg(windows)]
+                    if heap.due(Instant::now(),activity.swap(false,Ordering::AcqRel),value.private_bytes){
+                        release_unused_heap();
+                    }
                     let line=record(value);
                     let _=append(&directory,&line);
                     if value.abnormal(){let _=std::fs::write(directory.join("last-resource-anomaly.log"),&line);interval=Duration::from_secs(5);}
@@ -171,7 +256,7 @@ impl Monitor {
                 if rx.recv_timeout(interval)!=Err(std::sync::mpsc::RecvTimeoutError::Timeout){break;}
             }
         })?;
-        Some(Self{_stop:stop})
+        Some(Self{_stop:stop,#[cfg(windows)]busy})
     }
 }
 
@@ -231,7 +316,27 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn heap_cleanup_waits_for_idle_and_ignores_normal_fluctuations(){
+        let mut heap=HeapRelease::default();
+        let now=Instant::now();
+        let mib=1024*1024;
+        assert!(!heap.due(now,true,70*mib));
+        assert!(heap.due(now+Duration::from_secs(30),false,75*mib));
+        assert!(!heap.due(now+Duration::from_secs(60),false,76*mib));
+        assert!(!heap.due(now+Duration::from_secs(90),false,82*mib));
+        assert!(!heap.due(now+Duration::from_secs(120),true,115*mib));
+        assert!(heap.due(now+Duration::from_secs(150),false,80*mib));
+        assert!(!heap.due(now+Duration::from_secs(155),false,100*mib));
+        assert!(heap.due(now+Duration::from_secs(210),false,100*mib));
+        assert!(!heap.due(now+Duration::from_secs(300),false,100*mib));
+        assert!(!heap.due(now+Duration::from_secs(330),false,75*mib));
+        assert!(!heap.due(now+Duration::from_secs(360),false,82*mib));
+        assert!(heap.due(now+Duration::from_secs(390),false,83*mib),"回收后按新的空闲占用判断增长");
+    }
+    #[cfg(windows)]
+    #[test]
     fn sampling_does_not_leak_snapshot_handles(){
+        assert!(process_thread_count().is_some_and(|n|n>=1));
         // 句柄数是整个测试进程的，并行的其他测试也会开关线程和连接；取三轮中增长最小的一轮判断。
         // 真正的泄漏每次采样至少多一个句柄，100 次采样会多出上百个，三轮都会超标。
         let growth=(0..3).map(|_|{

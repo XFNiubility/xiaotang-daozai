@@ -25,6 +25,8 @@ fn caldav_login_page_blocks_saving_but_empty_calendar_can_be_saved() {
         };
         h.app.calendar.test_password = "test-password".into();
         h.app.calendar.testing = true;
+        h.app.calendar.form.show_add_dialog();
+        h.app.calendar.form.close_after_save = true;
         let result = mock_caldav_connection(cfg.provider, &cfg.username, status, content_type, body);
         h.app.calendar_event(result);
         let saved = load_configs();
@@ -33,6 +35,8 @@ fn caldav_login_page_blocks_saving_but_empty_calendar_can_be_saved() {
 
         assert_eq!(h.app.calendar.connected, expected_saved, "{status} {body}");
         assert_eq!(h.app.calendar.note_error, !expected_saved);
+        assert_eq!(h.app.calendar.form.open, !expected_saved);
+        assert!(!h.app.calendar.form.close_after_save);
         if expected_saved {
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].username, cfg.username);
@@ -73,7 +77,7 @@ fn calendar_connection_with_parse_warning_is_saved_and_sync_keeps_cached_events(
     assert_eq!(h.app.calendar.feeds[0].warning, warning);
     assert!(h.app.calendar.last_sync.is_empty());
 
-    let events = vec![crate::mail::Meeting {
+    let events = vec![crate::mail::Meeting {join:None,
         uid: "cached".into(), title: "已同步的日程".into(), start: 1, end: None, all_day: false, at: String::new(),
     }];
     h.app.calendar_event(Event::Synced { config: config.clone(), events, at: "12:00".into() });
@@ -140,7 +144,7 @@ fn calendar_partial_sync_preview(){
         let mut h=H::new();let config=Config{provider:Provider::DingTalk,username:"mock".into(),href:None,server:None};
         h.app.calendar.config=Some(config.clone());let month=h.app.calendar.view.month;
         let start=(chrono::Local::now()+chrono::Duration::minutes(30)).timestamp();
-        let events=if empty{vec![]}else{vec![crate::mail::Meeting{uid:"preview".into(),title:"面试安排".into(),start,end:Some(start+1800),all_day:false,at:"面试时间".into()}]};
+        let events=if empty{vec![]}else{vec![crate::mail::Meeting{join:None,uid:"preview".into(),title:"面试安排".into(),start,end:Some(start+1800),all_day:false,at:"面试时间".into()}]};
         h.app.calendar_event(Event::MonthLoaded{config:config.clone(),month,result:Ok(events)});
         h.app.calendar_event(Event::Warning{config,month:Some(month),message:"1 处日历读取失败；日历服务器拒绝访问（403）".into()});h.app.show_page(crate::app::CALENDAR_PAGE);
         let mut raster=feature_raster();let day=chrono::Local::now().date_naive().to_string();

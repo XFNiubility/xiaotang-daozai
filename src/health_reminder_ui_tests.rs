@@ -24,6 +24,24 @@ fn click_badge(h:&mut H,kind:&str) {
 }
 
 #[test]
+fn water_banner_follows_saved_duration_without_changing_stand_up_alerts() {
+    use crate::extras::HealthReminder;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    let path=crate::model::config_dir().join("settings.txt");
+    for (value,seconds) in [("0",8.),("999",8.),("invalid",8.),("12",12.),("20",20.)] {
+        std::fs::write(&path, format!("water_banner_seconds={value}\n")).unwrap();
+        crate::model::Settings::load().save();
+        h.app.settings=crate::model::Settings::load();
+        h.app.alert(HealthReminder::Water.title(),"喝水",2,false);
+        assert_eq!(h.app.history.front().unwrap().duration,seconds);
+        h.app.confirm_health_reminder(HealthReminder::Water);
+    }
+    h.app.alert(HealthReminder::Sit.title(),"起身",2,false);
+    assert_eq!(h.app.history.front().unwrap().duration,8.);
+}
+
+#[test]
 fn health_reminders_wait_without_repeating_or_advancing_timers(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=due();
     let (water_start,sit_due)=(h.app.last_reminder,h.app.sit_due());
@@ -33,6 +51,100 @@ fn health_reminders_wait_without_repeating_or_advancing_timers(){
     assert_eq!(h.app.last_reminder,water_start,"未确认不能推进饮水计时");
     assert_eq!(h.app.sit_due(),sit_due,"锁屏和等待不能推进久坐计时");
     assert!(badge(&h,"water").width()>10.0 && badge(&h,"sit").width()>10.0);
+}
+
+#[test]
+fn feedback_expanded_health_reminder_is_visible_without_stalling_other_alerts() {
+    use crate::extras::HealthReminder;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    h.app.settings.system_notify=false;
+    h.app.show_page(crate::app::WATER_PAGE);
+    h.app.toast=None;
+    h.app.alert(HealthReminder::Water.title(),"喝水",2,true);
+    h.app.alert(HealthReminder::Sit.title(),"起来走走",2,true);
+    h.frame(vec![]);
+    assert!(h.app.open);
+    assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),Some(HealthReminder::Water.title()));
+    assert!(h.app.health_pending[0]);
+    h.t+=9.0;h.frame(vec![]);
+    assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),Some(HealthReminder::Sit.title()));
+    h.t+=9.0;h.frame(vec![]);
+    assert!(h.app.notice.is_none() && h.app.toast.is_none());
+    assert_eq!(h.app.health_pending,[true,true]);
+}
+
+#[test]
+fn expanded_reminders_show_only_the_title_and_leave_the_queue_running() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (title,expected) in [("待办到时间了",true),("会议提醒",true),("新邮件",true),("电量偏低",true),("系统音量",false)] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.settings.system_notify=false;
+        h.app.show_page(crate::app::WATER_PAGE);
+        h.app.toast=None;
+        h.app.alert(title,"不要显示正文",4,true);
+        h.frame(vec![]);
+        assert!(h.app.open);
+        assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),expected.then_some(title));
+        h.t+=13.0;h.frame(vec![]);
+        assert!(h.app.notice.is_none() && h.app.toast.is_none());
+    }
+}
+
+#[test]
+fn feedback_sound_only_is_opt_in_and_does_not_send_system_notifications() {
+    use crate::app::Cmd;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (enabled,locked,full,title,expected) in [
+        (true,false,false,"喝水时间到了",1),
+        (true,false,false,"待办到时间了",1),
+        (true,false,false,"系统音量",0),
+        (false,false,false,"待办到时间了",0),
+        (true,true,false,"待办到时间了",0),
+        (true,false,true,"待办到时间了",0),
+    ] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.settings.system_notify=false;
+        h.app.settings.sound=true;
+        h.app.settings.notifications=enabled;
+        h.screen_locked=locked;h.fullscreen=full;
+        h.app.settings.hide_fullscreen=true;
+        h.cmds.clear();
+        h.app.alert(title,"测试",2,true);
+        for _ in 0..5 {h.frame(vec![]);}
+        assert!(!h.cmds.iter().any(|cmd|matches!(cmd,Cmd::Notify(..))));
+        assert_eq!(h.cmds.iter().filter(|cmd|matches!(cmd,Cmd::PlayReminderSound)).count(),expected);
+    }
+}
+
+#[test]
+fn release_feedback_health_alerts_fire_after_global_mute_is_lifted() {
+    use crate::app::Cmd;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.notifications = false;
+    h.app.settings.system_notify = true;
+    h.app.settings.lunch_rest = false;
+    h.app.settings.water_start = 0;
+    h.app.settings.water_end = 0;
+    h.frame(vec![]);
+    h.app.water.remind = true;
+    h.app.settings.sit_remind = true;
+    h.t += 61.0 * 60.0;
+    h.cmds.clear();
+    h.frame(vec![]);
+    assert_eq!(h.app.health_pending, [false, false], "静音时不能提前消耗到点提醒");
+    assert!(h.app.health_badges().is_empty());
+    assert!(!h.cmds.iter().any(|cmd| matches!(cmd, Cmd::Notify(..))));
+
+    h.app.settings.notifications = true;
+    h.frame(vec![]);
+    assert_eq!(h.app.health_pending, [true, true]);
+    for kind in crate::extras::HealthReminder::ALL {
+        assert!(h.cmds.iter().any(|cmd| matches!(cmd, Cmd::Notify(title, ..) if title == kind.title())));
+    }
+    assert!(h.app.notice.as_ref().is_some_and(|notice| notice.health().is_some()));
 }
 
 #[test]
@@ -48,6 +160,46 @@ fn health_badges_confirm_independently_and_do_not_record_water(){
     let alerts=h.app.history.len();
     h.cursor=None;h.t+=44.0*60.0;h.frame(vec![]);assert_eq!(h.app.history.len(),alerts);
     h.t+=61.0;h.frame(vec![]);assert!(h.app.history.len()>alerts,"确认后再完整计时到点提醒");
+}
+
+#[test]
+fn health_badge_logs_one_custom_serving_only_when_enabled(){
+    use crate::model::Dock;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (dock,open) in [(Dock::Top,false),(Dock::Top,true),(Dock::Left,true),(Dock::Right,true)] {
+        let mut h=due();
+        assert!(!h.app.settings.water_badge_records);
+        h.app.settings.water_badge_records=true;
+        h.app.settings.serving_ml=375;
+        h.app.settings.dock=dock;
+        h.app.settings.save();
+        assert!(crate::model::Settings::load().water_badge_records);
+        if open {
+            h.app.show_page(crate::app::WATER_PAGE);
+            h.hover(H::local(280.0,80.0),1.0);
+        }
+        click_badge(&mut h,"water");
+        h.app.acknowledge_health_badge(crate::extras::HealthReminder::Water);
+        assert_eq!(h.app.water.drunk_ml,375,"重复的确认事件不能再记一杯");
+        assert_eq!(h.app.last_drink.map(|(amount,_)|amount),Some(375));
+        assert!((h.app.last_reminder-h.t).abs()<0.1);
+        assert!(h.app.health_pending[1]);
+        click_badge(&mut h,"sit");
+        assert_eq!(h.app.water.drunk_ml,375);
+        assert_eq!(h.app.health_pending,[false,false]);
+    }
+}
+
+#[test]
+fn health_badge_setting_preserves_banner_dismissal(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    h.app.settings.water_badge_records=true;
+    h.app.alert("喝水时间到了","喝点水吧",2,false);
+    for _ in 0..60{h.frame(vec![]);}
+    h.click_text("知道了");
+    assert!(!h.app.health_pending[0]);
+    assert_eq!(h.app.water.drunk_ml,0);
 }
 
 #[test]

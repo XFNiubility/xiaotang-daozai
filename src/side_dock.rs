@@ -6,6 +6,7 @@
 //! 吉祥物和岛上歌词是横向内容，侧边停靠时不显示。
 
 use crate::app::{App, Env, Phase, BAR_H_MIN, BAR_W_MIN, PILL_GAP, PW};
+use crate::bar_layout::{self as bar, ResidentItem};
 use crate::model::{Dock, IslandShape, ResidentDate};
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
@@ -18,7 +19,7 @@ pub const SIDE_H: f32 = 600.0;
 /// 收起时竖向胶囊的厚度。
 pub const SIDE_BAR_W: f32 = 36.0;
 #[cfg(feature="sdk-js")]
-const PINNED_HEIGHT: f32 = 42.0;
+pub(crate) const PINNED_HEIGHT: f32 = 42.0;
 /// 岛体中心能离开屏幕竖直中线的预留：展开面板（最高约 236）与肩部、阴影留在屏幕内。
 pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
@@ -50,19 +51,39 @@ impl App {
         if self.settings.show_clock {items.push(SideItem::Clock);}
         match self.settings.resident_date {
             ResidentDate::Off=>{},
-            ResidentDate::Gregorian=>items.push(SideItem::Date(20.0)),
+            ResidentDate::Weekday | ResidentDate::Gregorian=>items.push(SideItem::Date(20.0)),
             ResidentDate::LunarOnly | ResidentDate::Lunar=>items.push(SideItem::Date(44.0)),
         }
         if self.weather_pill().is_some() {items.push(SideItem::Weather);}
         if !self.wireless_resident().is_empty(){items.push(SideItem::Wireless);}
         if self.settings.show_battery && self.resident_power.0.is_some() { items.push(SideItem::Battery); }
-        if self.performance_on_bar() {items.push(SideItem::Performance(self.settings.performance_bar.side_height(self.settings.performance_metrics)));}
+        if self.performance_on_bar() {items.push(SideItem::Performance(self.settings.performance_bar.side_height(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order)));}
         if self.media.is_music() { items.push(SideItem::Music); }
         if self.pomo.running { items.push(SideItem::Focus); }
         items.extend(self.quota_side_items().into_iter().map(|(index, h)| SideItem::Quota(index, h)));
         if self.notification_bell().is_some() { items.push(SideItem::Bell); }
         #[cfg(feature="sdk-js")]
         items.extend((0..self.pinned_displays.len()).map(SideItem::Pinned));
+        if !self.settings.resident_order.is_empty() {
+            items.sort_by_key(|item| {
+                let slot = match item {
+                    SideItem::Clock | SideItem::Date(_) => bar::CLOCK,
+                    SideItem::Weather => bar::WEATHER,
+                    SideItem::Battery => bar::BATTERY,
+                    SideItem::Music => bar::MUSIC,
+                    SideItem::Focus => bar::FOCUS,
+                    SideItem::Wireless => bar::BLUETOOTH,
+                    SideItem::Performance(_) => bar::PERFORMANCE,
+                    SideItem::Quota(..) => bar::QUOTA,
+                    SideItem::Bell => bar::BELL,
+                    #[cfg(feature="sdk-js")]
+                    SideItem::Pinned(index) => return self.settings.resident_order.iter().position(|entry| {
+                        matches!(entry, ResidentItem::Plugin(id) if *id == self.pinned_displays[*index].plugin)
+                    }).unwrap_or(usize::MAX),
+                };
+                self.settings.resident_order.iter().position(|entry| *entry == ResidentItem::Builtin(slot)).unwrap_or(usize::MAX)
+            });
+        }
         items
     }
 
@@ -76,8 +97,16 @@ impl App {
         if minimal { (BAR_H_MIN, BAR_W_MIN) } else { (SIDE_BAR_W, self.side_bar_len().min(self.resident_limit())) }
     }
 
-    fn side_gap(&self) -> f32 {
-        if self.settings.island_shape == IslandShape::Pill { PILL_GAP } else { 0.0 }
+    /// 岛体离停靠边的空隙。任务栏模式下画布底边是任务栏底边。
+    pub(crate) fn side_gap(&self) -> f32 {
+        if let Some(lane) = self.taskbar_lane {
+            let resting = (lane.height - self.h.pos.min(lane.height)) / 2.0;
+            return crate::anim::lerp(resting, lane.height + PILL_GAP, self.taskbar_lift.pos);
+        }
+        if self.settings.island_shape != IslandShape::Pill { return 0.0; }
+        // 极简细线贴边，随岛体展开逐渐恢复胶囊间距，给窗口标题和标签页让出空间。
+        let thickness=if self.side() {self.w.pos} else {self.h.pos};
+        PILL_GAP * crate::anim::smoothstep(BAR_H_MIN,crate::app::BAR_H,thickness)
     }
 
     /// 宽 `w`、高 `h` 的岛体在画布 `win` 里的位置：上下停靠水平居中贴边，
@@ -95,13 +124,13 @@ impl App {
     /// 展开面板（页面内容）的左上角。
     pub(crate) fn content_origin(&self, win: Rect) -> Pos2 {
         let height=if self.dock()==Dock::Bottom {self.h.pos}else{self.page_height.pos};
-        self.island_rect(win, PW, height).min
+        self.island_rect(win, self.page_width.pos, height).min
     }
 
     /// 侧边停靠的命中区域：收起时是胶囊外扩几点并一直延伸到屏幕边缘，展开时是整个面板。
     pub(crate) fn side_hit_rect(&self, win: Rect, p: f32, page_height: f32) -> Rect {
         let rect = if p > 0.04 || self.open {
-            self.island_rect(win, PW, page_height).expand2(Vec2::new(4.0, 2.0))
+            self.island_rect(win, self.panel_width(), page_height).expand2(Vec2::new(4.0, 2.0))
         } else {
             let (w, h) = (self.w.pos, self.h.pos);
             self.island_rect(win, w, h).expand2(Vec2::new(4.0, 6.0))
@@ -116,17 +145,21 @@ impl App {
 
     /// 毛玻璃取样点（画布坐标）：岛体外侧上下左右各取几处估计身后明暗。
     pub fn backdrop_points(&self, horizontal_width: f32) -> Vec<(f32, f32)> {
+        // 展开成更宽的面板时，取样点退到面板外面。
+        let wider = if self.open { self.panel_width() - PW } else { 0.0 };
         match self.dock() {
             Dock::Top | Dock::Bottom => {
+                let reach = 270.0 + wider / 2.0;
                 let cx = horizontal_width / 2.0;
-                let bottom = crate::app::WIN_H - 6.0;
-                let y=|v| if self.dock()==Dock::Bottom {crate::app::WIN_H-v} else {v};
-                vec![(cx - 270.0, y(6.0)), (cx - 270.0, y(26.0)), (cx + 270.0, y(6.0)), (cx + 270.0, y(26.0)), (cx - 130.0, y(bottom)), (cx, y(bottom)), (cx + 130.0, y(bottom))]
+                let bottom = self.canvas_height() - 6.0;
+                let y=|v| if self.dock()==Dock::Bottom {self.canvas_height()-v} else {v};
+                vec![(cx - reach, y(6.0)), (cx - reach, y(26.0)), (cx + reach, y(6.0)), (cx + reach, y(26.0)), (cx - 130.0, y(bottom)), (cx, y(bottom)), (cx + 130.0, y(bottom))]
             }
             dock => {
-                let (near, far) = if dock == Dock::Left { (6.0, SIDE_W - 6.0) } else { (SIDE_W - 6.0, 6.0) };
-                let mid = if dock == Dock::Left { 26.0 } else { SIDE_W - 26.0 };
-                let cy = SIDE_H / 2.0;
+                let (width, height) = self.canvas(0.0).side;
+                let reach = SIDE_W - 6.0 + wider;
+                let (near, mid, far) = if dock == Dock::Left { (6.0, 26.0, reach) } else { (width - 6.0, width - 26.0, width - reach) };
+                let cy = height / 2.0;
                 vec![(near, cy - 170.0), (mid, cy - 170.0), (near, cy + 170.0), (mid, cy + 170.0), (far, cy - 60.0), (far, cy), (far, cy + 60.0)]
             }
         }
@@ -145,7 +178,7 @@ impl App {
             let mid = y + h / 2.0;
             match item {
                 SideItem::Clock => {
-                    let text=self.settings.clock_text(&env.clock);
+                    let text=self.settings.clock_text(crate::app::shown_time(env).0);
                     let (hour, minute) = side_clock(&text);
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
                     c.text(cx, top, &hour, 13.5, W::Bold, theme::WHITE, H::Center);
@@ -167,12 +200,26 @@ impl App {
                 SideItem::Quota(index, h) => self.draw_quota_side(c, cx, mid, h, index),
                 #[cfg(feature="sdk-js")]
                 SideItem::Pinned(index) => if let Some(display) = self.pinned_displays.get(index) {
+                    let width = display.side_width(width);
+                    if c.live && c.rect(cx - width / 2.0, mid - h / 2.0, width, h).intersect(c.painter.clip_rect()).is_positive() {
+                        self.visible_plugin_pins.push(index);
+                    }
+                    if self.settings.hover_switch_pages && !self.open && self.pinned_has_hover_page(&display.plugin) {
+                        if let Some(rect)=display.page_hover_rect(c,cx,mid,width,true) {
+                            self.hover_page_rects.push((self.dock(),false,rect,crate::hover_navigation::HoverTarget::Plugin(display.plugin.clone())));
+                        }
+                    }
+                    if let Some(rect) = display.entry_rect(c, cx, mid, width, true) {
+                        self.pinned_entry_rects.push((self.dock(),rect));
+                    }
                     let (click, repaint_after, animating) =
-                        display.draw(c, cx, mid, display.width(width), true, self.pinned_canvas_theme());
+                        display.draw_side(c, cx, mid, width, self.pinned_canvas_theme(),
+                            self.plugins.pinned_name(&display.plugin),
+                            self.plugins.navigation_icon(&display.plugin));
                     self.pinned_frame.include(repaint_after, animating);
-                    if click {
+                    if let Some(primary) = click {
                         let id=display.plugin.clone();
-                        self.show_status_page(&id);
+                        self.click_pinned(c.ui.ctx(),&id,primary);
                     }
                 },
                 SideItem::Bell => {

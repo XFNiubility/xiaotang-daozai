@@ -19,15 +19,31 @@ pub(super) enum SourceKind {
     File,
     Loopback,
     #[cfg(windows)]
+    Native,
+    #[cfg(windows)]
     Https,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum SourceGrant {
     File(PathBuf),
+    #[cfg(windows)]
+    Imported(std::sync::Arc<str>),
+    #[cfg(windows)]
+    TokenUsage,
     Loopback(String),
     #[cfg(windows)]
+    Companion(super::companion::Service),
+    #[cfg(windows)]
+    Native { provider: super::native_source::Provider, choice: super::native_source::Choice },
+    #[cfg(windows)]
+    LoopbackActions { url: String, sources: Vec<super::source_write::WriteSource>, bearer: bool },
+    #[cfg(windows)]
     Https { url: String },
+    #[cfg(windows)]
+    HttpsPrivate { url: String, ip: IpAddr },
+    #[cfg(windows)]
+    HttpsPost { url: String },
     #[cfg(windows)]
     HttpsSources { hosts: Vec<String>, sources: Vec<super::source_https::NetworkSource> },
 }
@@ -36,9 +52,15 @@ impl SourceGrant {
     pub(super) fn kind(&self) -> SourceKind {
         match self {
             Self::File(_) => SourceKind::File,
+            #[cfg(windows)]
+            Self::Imported(_) | Self::TokenUsage => SourceKind::File,
             Self::Loopback(_) => SourceKind::Loopback,
             #[cfg(windows)]
-            Self::Https { .. } | Self::HttpsSources { .. } => SourceKind::Https,
+            Self::Native { .. } => SourceKind::Native,
+            #[cfg(windows)]
+            Self::Companion(_) | Self::LoopbackActions { .. } => SourceKind::Loopback,
+            #[cfg(windows)]
+            Self::Https { .. } | Self::HttpsPrivate { .. } | Self::HttpsPost { .. } | Self::HttpsSources { .. } => SourceKind::Https,
         }
     }
 
@@ -46,9 +68,22 @@ impl SourceGrant {
         check_cancelled(cancelled)?;
         match self {
             Self::File(path) => read_file(path, cancelled),
-            Self::Loopback(address) => read_http(address, cancelled),
             #[cfg(windows)]
-            Self::Https { .. } | Self::HttpsSources { .. } => Err(io::Error::other("HTTPS 数据源缺少网络配置")),
+            Self::TokenUsage => super::token_usage::read(cancelled),
+            #[cfg(windows)]
+            Self::Imported(data) if data.len() as u64 <= MAX_BYTES => Ok(data.to_string()),
+            #[cfg(windows)]
+            Self::Imported(_) => Err(io::ErrorKind::InvalidData.into()),
+            Self::Loopback(address) => read_http(address, None, cancelled),
+            #[cfg(windows)]
+            Self::Companion(service)=>service.read(cancelled),
+            #[cfg(windows)]
+            Self::Native { .. } => Err(io::Error::other("系统数据须由宿主采集")),
+            #[cfg(windows)]
+            Self::LoopbackActions { .. } => Err(io::Error::other("动作数据源须由宿主读取")),
+            #[cfg(windows)]
+            Self::Https { .. } | Self::HttpsPrivate { .. } | Self::HttpsPost { .. } | Self::HttpsSources { .. } =>
+                Err(io::Error::other("HTTPS 数据源缺少网络配置")),
         }
     }
 }
@@ -64,7 +99,7 @@ pub(super) fn grant_url(raw: &str) -> Result<SourceGrant, String> {
     Ok(SourceGrant::Loopback(url.into()))
 }
 
-fn loopback_url(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
+pub(super) fn loopback_url(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
     if raw.len() > 2048 || raw.chars().any(char::is_control) {
         return None;
     }
@@ -97,7 +132,23 @@ fn loopback_url(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
     ))
 }
 
-fn read_http(raw: &str, cancelled: &AtomicBool) -> io::Result<String> {
+pub(super) fn failure_hint(kind: SourceKind, error: &io::Error) -> String {
+    use io::ErrorKind::*;
+    match (kind, error.kind()) {
+        (SourceKind::File, InvalidData) => crate::tr!("请改用 UTF-8 文本文件", "Choose a UTF-8 text file"),
+        (SourceKind::File, _) => crate::tr!("文件无法读取，请重新选择本地文件", "Select an accessible local file"),
+        (SourceKind::Loopback, PermissionDenied) => crate::tr!("本机配对已失效，请重新连接", "Pair again with the local service"),
+        (SourceKind::Loopback, NotFound) => crate::tr!("本机接口不匹配，检查组件版本", "Check the local service version"),
+        (SourceKind::Loopback, TimedOut) => crate::tr!("本机服务未及时响应", "The local service timed out"),
+        (SourceKind::Loopback, WouldBlock) => crate::tr!("请求过多，稍后再试", "Rate limited, try again later"),
+        (SourceKind::Loopback, InvalidData) => crate::tr!("本机服务返回格式无效", "Invalid local response"),
+        (SourceKind::Loopback, _) => crate::tr!("无法连接，请确认本机服务正在运行", "Check that the local service is running"),
+        #[cfg(windows)]
+        _ => crate::tr!("请在连接设置检查授权", "Check your connection settings"),
+    }.into()
+}
+
+pub(super) fn read_http(raw: &str, token: Option<&str>, cancelled: &AtomicBool) -> io::Result<String> {
     let (url, addresses) = loopback_url(raw).ok_or_else(|| io::Error::other(URL_ERROR))?;
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
@@ -105,17 +156,33 @@ fn read_http(raw: &str, cancelled: &AtomicBool) -> io::Result<String> {
         .resolver(move |_: &str| Ok(addresses.clone()))
         .build();
     check_cancelled(cancelled)?;
-    let response = agent
+    let mut request = agent
         .get(url.as_str())
         .timeout(HTTP_TIMEOUT)
         .set("Accept", "application/json, text/plain")
-        .set("Accept-Encoding", "identity")
-        .call()
-        .map_err(|_| io::Error::other("本机数据源无法读取"))?;
+        .set("Accept-Encoding", "identity");
+    let authorization = token.map(|value| format!("Bearer {value}"));
+    if let Some(value) = &authorization { request = request.set_sensitive("Authorization", value); }
+    let response = request.call()
+        .map_err(|e| match e {
+            ureq::Error::Status(401 | 403, _) => io::Error::new(io::ErrorKind::PermissionDenied, "本机配对已失效"),
+            ureq::Error::Status(404 | 405, _) => io::Error::new(io::ErrorKind::NotFound, "本机接口版本不匹配"),
+            ureq::Error::Status(429, _) => io::Error::new(io::ErrorKind::WouldBlock, "本机服务请求过多"),
+            ureq::Error::Transport(ref t) if std::error::Error::source(t)
+                .and_then(|e| e.downcast_ref::<io::Error>())
+                .is_some_and(|e| matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) =>
+                io::Error::new(io::ErrorKind::TimedOut, "本机服务超时"),
+            _ => io::Error::other("本机数据源无法读取"),
+        })?;
     if !(200..300).contains(&response.status()) {
         return Err(io::Error::other("本机数据源没有直接返回数据"));
     }
-    read_text(response.into_reader(), cancelled, MAX_BYTES)
+    let text = read_text(response.into_reader(), cancelled, MAX_BYTES)?;
+    #[cfg(windows)]
+    if token.is_some_and(|token| super::source_https::contains_secret(&text, token)) {
+        return Err(io::Error::other("本机数据源返回了配对凭据"));
+    }
+    Ok(text)
 }
 
 pub(super) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
@@ -126,6 +193,17 @@ pub(super) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
 }
 
 pub(super) fn read_text(reader: impl Read, cancelled: &AtomicBool, limit: u64) -> io::Result<String> {
+    let bytes = read_bytes(reader, cancelled, limit)?;
+    let mut text =
+        String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "数据源必须使用 UTF-8"))?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    check_cancelled(cancelled)?;
+    Ok(text)
+}
+
+fn read_bytes(reader: impl Read, cancelled: &AtomicBool, limit: u64) -> io::Result<Vec<u8>> {
     let mut reader = reader.take(limit + 1);
     let mut bytes = Vec::new();
     let mut buf = [0; 4096];
@@ -140,17 +218,12 @@ pub(super) fn read_text(reader: impl Read, cancelled: &AtomicBool, limit: u64) -
     if bytes.len() as u64 > limit {
         return Err(io::Error::other(format!("数据源超过 {} KiB", limit / 1024)));
     }
-    let mut text =
-        String::from_utf8(bytes).map_err(|_| io::Error::other("数据源必须使用 UTF-8"))?;
-    if text.starts_with('\u{feff}') {
-        text.drain(..'\u{feff}'.len_utf8());
-    }
     check_cancelled(cancelled)?;
-    Ok(text)
+    Ok(bytes)
 }
 
 #[cfg(windows)]
-fn is_file_path(path: &Path) -> bool {
+pub(super) fn is_file_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
     matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
@@ -170,6 +243,20 @@ fn is_file_path(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn read_file(path: &Path, cancelled: &AtomicBool) -> io::Result<String> {
+    read_text(open_local_file(path, cancelled)?, cancelled, MAX_BYTES)
+}
+
+#[cfg(windows)]
+pub(super) fn read_local_bytes(
+    path: &Path,
+    cancelled: &AtomicBool,
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    read_bytes(open_local_file(path, cancelled)?, cancelled, limit)
+}
+
+#[cfg(windows)]
+pub(super) fn open_local_file(path: &Path, cancelled: &AtomicBool) -> io::Result<std::fs::File> {
     use std::{
         fs,
         os::windows::{
@@ -237,7 +324,7 @@ fn read_file(path: &Path, cancelled: &AtomicBool) -> io::Result<String> {
     {
         return Err(invalid());
     }
-    read_text(file, cancelled, MAX_BYTES)
+    Ok(file)
 }
 
 #[cfg(not(windows))]
@@ -321,6 +408,26 @@ mod tests {
         assert!(
             matches!(redirected.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_reflected_pairing_tokens_out_of_read_results() {
+        use std::{io::Write, net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/status", listener.local_addr().unwrap());
+        let responder = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HTTP_TIMEOUT)).unwrap();
+            let request: Vec<_> = io::BufRead::lines(io::BufReader::new(&mut stream))
+                .map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
+            assert!(request.iter().any(|line| line.eq_ignore_ascii_case("Authorization: Bearer example-secret")));
+            let body = r#"{"example\u002dsecret":true}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let result = read_http(&address, Some("example-secret"), &AtomicBool::new(false));
+        responder.join().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "本机数据源返回了配对凭据");
     }
 
     #[cfg(windows)]

@@ -1,32 +1,13 @@
-"""Angry Miao AM Infinity 8K on its 2.4 GHz receiver/basetta (3151:5007).
+"""读取 `3151:5007` 共用 2.4G 接收器的电量。
 
-Protocol from the AJAZZ Control Center project (Aiacos/ajazz-control-center,
-GPL-3.0): its "AJ-series mouse battery" write-up and the byte table it cites.
-That project reads the same USB id on its own hardware - the AJAZZ AJ159 APEX
-(2.4G 8K) per its device matrix; the receiver of an AM Infinity enumerates as
-'AM INFINITY 8K MOUSE' with the identical six collections.
+怒喵 Infinity.100 在接口 2 使用 0 号 Feature 报告查询基座状态。
+基座状态缺少有效电量时，沿用原厂驱动的中继流程读取鼠标电量。
+https://github.com/TheMasterDingo/aminf-cli/blob/main/tests/fixtures/100-dongle.json
+https://github.com/TheMasterDingo/aminf-cli/blob/main/aminf/m100/device.py
+https://github.com/HeyOkay/HaloBattery/issues/72
 
-The charge is not a one-shot query. The basetta (the receiver the mouse pairs
-to over 2.4 GHz) mirrors the mouse's charge into its status feature report
-only after it receives the vendor's ~1 Hz status poll, so the read is a
-two-step sequence on the usage page 0xFFFF / usage 0x02 control collection:
-
-    request   feature report id 0x00:  00 F7 00 ... (zero payload)
-    wait      ~30 ms for the 2.4G round-trip
-    reply     feature report 0x05:     05 00 00 64 01 01 01 02   (Windows)
-
-The charge is the byte after the report id and the zero padding (byte 3 on
-Windows hidapi; byte 2 for an unnumbered Linux read - auto-detected). A
-non-zero byte before the charge is junk a wireless reconnect can return and
-is refused; a charge of 0 means the link is not up yet and is reported as
-unknown, never as a wrong 0 %. The reference ships the 65-byte poll in its
-app and tries both 65 and 67 in its hardware probe, so both are tried here.
-The status report carries no charging flag, so none is shown. Nothing else
-is ever written to the device.
-
-**Unverified** on the AM Infinity itself: the exchange is hardware-confirmed
-by the reference project on its own unit; the receiver of #72 has to answer
-once for this layout to be confirmed too.
+AJAZZ AJ159 APEX 的同 ID 接收器沿用原上游 0x05 读法。
+两个读法都只显示鼠标电量，充电状态保持未知。
 """
 from __future__ import annotations
 
@@ -44,6 +25,7 @@ from .base import DeviceStatus, Provider, hexdump, log
 VID = 0x3151
 PID = 0x5007
 NAME = "AM Infinity 8K Mouse"
+SHARED_NAME = "3151:5007 2.4G 鼠标接收器"
 
 CONTROL_USAGE_PAGE = 0xFFFF      # the control collection: usage page 0xFFFF ...
 CONTROL_USAGE = 0x02             # ... and usage 0x02 (interface 2 / MI_02 in the reference)
@@ -53,6 +35,10 @@ STATUS_POLL_OPCODE = 0xF7        # the vendor's ~1 Hz status poll, zero payload
 POLL_LENGTHS = (65, 67)          # the app sends 65; the hardware probe tries both
 SETTLE_S = 0.03                  # one 2.4G round-trip is enough from cold
 ASLEEP_KEEP = 300                # s, as in the other receiver providers
+RELAY_OPEN = 0xF6
+RELAY_LENGTH = 0xFE
+RELAY_FETCH = 0xFC
+MOUSE_BATTERY = 0xD6
 
 
 def control_collection(ifaces: List[dict]) -> Optional[dict]:
@@ -84,6 +70,68 @@ def parse_charge(frame) -> Optional[int]:
     return charge
 
 
+def parse_infinity_charge(frame) -> Optional[int]:
+    if frame and len(frame) == 65 and bytes(frame[:3]) == b"\0\0\0" and 0 < frame[3] <= 100:
+        return frame[3]
+    return None
+
+
+def infinity_mouse_offline(status) -> bool:
+    # Windows 会把 0 号报告头放在载荷前，断开标记位于载荷第 4 字节。
+    return bool(status and len(status) == 65 and status[0] == 0 and status[1] == 0 and status[5] == 1)
+
+
+def infinity_send(dev, command: int, argument: int = 0) -> None:
+    packet = bytearray(65)
+    packet[1:3] = bytes((command, argument))
+    if command == MOUSE_BATTERY:
+        packet[8] = 0xFF - MOUSE_BATTERY
+    if dev.send_feature_report(packet) != len(packet):
+        raise OSError("AM Infinity feature report was not sent")
+    time.sleep(0.005)
+
+
+def infinity_reply(dev, command: int) -> bytes:
+    infinity_send(dev, command)
+    time.sleep(SETTLE_S)
+    reply = dev.get_feature_report(0, 65)
+    return bytes(reply) if reply and len(reply) == 65 and reply[0] == 0 else b""
+
+
+def infinity_wait(dev, ready) -> bool:
+    # 接收器可能先回旧状态。只等有限次数，避免拖住同批设备的采集。
+    for _ in range(4):
+        status = infinity_reply(dev, STATUS_POLL_OPCODE)
+        if infinity_mouse_offline(status):
+            return False
+        if status and ready(status):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def read_infinity_mouse_charge(dev) -> Optional[int]:
+    infinity_send(dev, RELAY_OPEN, 5)
+    charge = None
+    try:
+        if not infinity_wait(dev, lambda s: s[6] == 1 or (s[1] == 0 and s[5] == 0 and s[7] == 2)):
+            return None
+        infinity_send(dev, RELAY_LENGTH, 64)
+        infinity_send(dev, MOUSE_BATTERY)
+        if not infinity_wait(dev, lambda s: s[1] in (1, MOUSE_BATTERY)):
+            return None
+        reply = infinity_reply(dev, RELAY_FETCH)
+        if reply and reply[1] == MOUSE_BATTERY and reply[3] != 0 and reply[4] <= 100:
+            charge = reply[4]
+        return charge
+    finally:
+        if charge is None:
+            try:
+                infinity_send(dev, RELAY_OPEN)
+            except (OSError, ValueError):
+                pass
+
+
 class AmInfinityProvider(Provider):
     name = "am_infinity"
 
@@ -91,7 +139,7 @@ class AmInfinityProvider(Provider):
         self._diag: List[str] = []
         self._last: Optional[Tuple[int, float]] = None    # (charge, when)
 
-    def _read(self, path: bytes) -> Optional[int]:
+    def _read(self, path: bytes, infinity: bool) -> Optional[int]:
         dev = hid.device()
         try:
             dev.open_path(path)
@@ -99,22 +147,35 @@ class AmInfinityProvider(Provider):
             self._diag.append(f"    open: {e}")
             return None
         try:
-            for length in POLL_LENGTHS:
+            lengths = (65,) if infinity else POLL_LENGTHS
+            report = 0 if infinity else STATUS_REPORT_ID
+            for length in lengths:
                 poll = [0x00, STATUS_POLL_OPCODE] + [0x00] * (length - 2)
                 try:
-                    dev.send_feature_report(poll)
+                    if dev.send_feature_report(poll) != length:
+                        continue
                 except (OSError, ValueError) as e:
                     self._diag.append(f"    send (len={length}): {e}")
                     continue
                 time.sleep(SETTLE_S)
                 try:
-                    resp = dev.get_feature_report(STATUS_REPORT_ID, 65)
+                    resp = dev.get_feature_report(report, 65)
                 except (OSError, ValueError):
-                    resp = None
-                charge = parse_charge(resp)
+                    continue
+                if infinity and infinity_mouse_offline(resp):
+                    return None
+                charge = parse_infinity_charge(resp) if infinity else parse_charge(resp)
                 if charge is not None:
                     self._diag.append(f"    reply: {hexdump(resp, 10)}")
                     return charge
+            if infinity:
+                try:
+                    charge = read_infinity_mouse_charge(dev)
+                except (OSError, ValueError) as e:
+                    self._diag.append(f"    battery relay: {e}")
+                else:
+                    if charge is not None:
+                        return charge
             self._diag.append("    no charge in the status report (mouse off or "
                               "asleep, or the 2.4G link is not up)")
             return None
@@ -139,25 +200,29 @@ class AmInfinityProvider(Provider):
         self._diag.append(f"[AM Infinity] pid={PID:04x} "
                           f"'{(ifaces[0].get('product_string') or '').strip()}'")
 
-        d = control_collection(ifaces)
+        infinity = any((row.get("product_string") or "").strip().casefold() == NAME.casefold()
+                       for row in ifaces)
+        name = NAME if infinity else SHARED_NAME
+        d = control_collection([row for row in ifaces
+                                if not infinity or row.get("interface_number") == 2])
         if d is None:
             self._diag.append(f"  no {CONTROL_USAGE_PAGE:04x}:{CONTROL_USAGE:04x} "
                               f"collection: nothing sent")
         else:
             self._diag.append(f"  iface={d.get('interface_number')} usage="
                               f"{d.get('usage_page', 0):04x}:{d.get('usage', 0):04x}")
-            charge = self._read(d["path"])
+            charge = self._read(d["path"], infinity)
             if charge is not None:
                 self._last = (charge, time.time())
-                return [DeviceStatus("am_infinity", NAME, charge, False, True,
-                                     "am_infinity", kind="mouse")]
+                return [DeviceStatus("am_infinity", name, charge, False, True,
+                                     "am_infinity", kind="mouse", charging_known=False)]
 
         # Silent receiver: it cannot tell a sleeping mouse from a switched-off
         # one, so the last value stays (greyed out) for a while, then the icon
         # is hidden and comes back with the next reading.
         if self._last and time.time() - self._last[1] < ASLEEP_KEEP:
-            return [DeviceStatus("am_infinity", NAME, self._last[0], False, False,
-                                 "am_infinity", kind="mouse")]
+            return [DeviceStatus("am_infinity", name, self._last[0], False, False,
+                                 "am_infinity", kind="mouse", charging_known=False)]
         return []
 
     def diagnostics(self) -> List[str]:

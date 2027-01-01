@@ -1,5 +1,11 @@
 //! 外观资源包的校验、选择和宿主读取接口。
-use super::{bounded, fail, font_assets, LocalPlugins, Manifest, Result};
+use super::{fail, font_assets, LocalPlugins, Manifest, Result};
+#[cfg(windows)]
+#[path = "appearance_preview.rs"]
+pub(super) mod preview;
+#[path = "personal_lyrics.rs"]
+mod personal_lyrics;
+use personal_lyrics::{Personal, PERSONAL};
 use crate::model::Skin;
 use crate::skin_paint::{Palette, CLASSIC, CREAM, GLASS_DARK, GLASS_LIGHT};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,11 +19,13 @@ pub(crate) enum Kind {
     Skin,
     Icon,
     Pet,
+    PetBody,
     Font,
+    Lyrics,
 }
 
 impl Kind {
-    const SELECTABLE: [Self; 3] = [Self::Skin, Self::Icon, Self::Pet];
+    const SELECTABLE: [Self; 5] = [Self::Skin, Self::Icon, Self::Pet, Self::PetBody, Self::Lyrics];
 
     pub(super) fn of(manifest: &Manifest) -> Option<Self> {
         if manifest.runtime != "assets" {
@@ -34,7 +42,9 @@ impl Kind {
             Self::Skin => "appearance.skin",
             Self::Icon => "appearance.icon",
             Self::Pet => "appearance.pet",
+            Self::PetBody => "appearance.pet-body",
             Self::Font => "appearance.font",
+            Self::Lyrics => "appearance.lyrics",
         }
     }
 
@@ -43,16 +53,20 @@ impl Kind {
             Self::Skin => "theme.json",
             Self::Icon => "icons.json",
             Self::Pet => "expressions.json",
+            Self::PetBody => "body.json",
             Self::Font => "fonts.json",
+            Self::Lyrics => "lyrics.json",
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Skin => "皮肤",
+            Self::Skin => crate::tr!("皮肤", "Skin"),
             Self::Icon => "功能图标",
             Self::Pet => "吉祥物表情",
+            Self::PetBody => crate::tr!("吉祥物角色", "Mascot Character"),
             Self::Font => "画布字体",
+            Self::Lyrics => crate::tr!("歌词样式","Lyrics Style"),
         }
     }
 
@@ -61,7 +75,9 @@ impl Kind {
             Self::Skin => 4096,
             Self::Icon => 128 * 1024,
             Self::Pet => 768 * 1024,
+            Self::PetBody => super::pet_body::SOURCE_LIMIT,
             Self::Font => 4096,
+            Self::Lyrics => 8192,
         }
     }
 }
@@ -71,7 +87,9 @@ pub(super) enum Pack {
     Skin(SkinPack),
     Icon(BTreeMap<String, Icon>),
     Pet(Arc<crate::pet_expressions::ExpressionSheets>),
+    PetBody(Arc<super::pet_body::Body>),
     Font(font_assets::Entry),
+    Lyrics(crate::lyrics_style::StylePack),
 }
 
 impl Pack {
@@ -83,7 +101,9 @@ impl Pack {
             Kind::Skin => Self::Skin(SkinPack::decode(source)?),
             Kind::Icon => Self::Icon(parse_icons(source)?),
             Kind::Pet => Self::Pet(Arc::new(parse_expressions(source)?)),
+            Kind::PetBody => return Err(fail("吉祥物角色包需要加载 PNG 图片")),
             Kind::Font => Self::Font(font_assets::Entry::decode(source)?),
+            Kind::Lyrics => Self::Lyrics(crate::lyrics_style::StylePack::decode(source)?),
         })
     }
 }
@@ -156,7 +176,7 @@ fn rgb(value: &str) -> Result<[u8; 3]> {
     let hex = value
         .strip_prefix('#')
         .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or_else(|| fail("皮肤颜色须为 #RRGGBB"))?;
+        .ok_or_else(|| fail("颜色须为 #RRGGBB"))?;
     let [_, red, green, blue] = u32::from_str_radix(hex, 16)?.to_be_bytes();
     Ok([red, green, blue])
 }
@@ -330,19 +350,27 @@ fn parse_expressions(source: &str) -> Result<crate::pet_expressions::ExpressionS
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Selection {
+    #[serde(skip)]
+    unreadable: bool,
     skin: Option<String>,
     icon: Option<String>,
     pet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pet_body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyrics: Option<String>,
+    #[serde(skip)]
+    personal: Option<Personal>,
 }
 
 impl Selection {
     const FILE: &str = "active-appearance.json";
 
     pub(super) fn read(dir: &std::path::Path) -> Self {
-        bounded(&dir.join(Self::FILE), 512)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let mut value: Self = super::read_preference(&dir.join(Self::FILE), 512)
+            .unwrap_or_else(|_| Self { unreadable: true, ..Self::default() });
+        value.personal = Personal::read(dir);
+        value
     }
 
     fn get(&mut self, kind: Kind) -> Option<&mut Option<String>> {
@@ -350,23 +378,45 @@ impl Selection {
             Kind::Skin => Some(&mut self.skin),
             Kind::Icon => Some(&mut self.icon),
             Kind::Pet => Some(&mut self.pet),
+            Kind::PetBody => Some(&mut self.pet_body),
+            Kind::Lyrics => Some(&mut self.lyrics),
             Kind::Font => None,
         }
     }
 }
 
 impl LocalPlugins {
-    pub(super) fn retain_available_appearance(&mut self) {
-        for kind in Kind::SELECTABLE {
-            if self.appearance_id(kind).is_none() {
-                if let Some(slot) = self.appearance.get(kind) {
-                    *slot = None;
-                }
-            }
-        }
+    #[cfg(all(windows, feature = "sdk-material"))]
+    pub fn startup_has_selected_skin(dir: &std::path::Path) -> bool {
+        let Some(id) = Selection::read(dir).skin.filter(|id| super::valid_id(id)) else {
+            return false;
+        };
+        super::bounded(&dir.join(format!("local-{id}.json")), 2 * 1024 * 1024)
+            .ok()
+            .and_then(|text| serde_json::from_str::<super::Record>(&text).ok())
+            .is_some_and(|record| {
+                record.enabled && record.valid(&id) && record.package.as_ref()
+                    .is_some_and(|package| Kind::of(&package.manifest) == Some(Kind::Skin))
+            })
     }
 
-    pub(super) fn forget_appearance(&mut self, id: &str) -> Result<()> {
+    pub(super) fn retain_available_appearance(&mut self) {
+        let mut selection = std::mem::take(&mut self.appearance);
+        for kind in Kind::SELECTABLE {
+            if kind == Kind::Lyrics && selection.lyrics.as_deref() == Some(PERSONAL) && selection.personal.is_some() { continue; }
+            let Some(slot) = selection.get(kind) else { continue };
+            if slot.as_deref().is_some_and(|id| self.appearance_package(id, kind).is_none() && !self.unreadable_record(id)) {
+                *slot = None;
+            }
+        }
+        self.appearance = selection;
+    }
+
+    pub(super) fn forget_appearance(&mut self, id: &str) -> Result<Option<Selection>> {
+        if self.appearance.unreadable && self.records.get(id).and_then(|r| r.package.as_ref())
+            .is_some_and(|pkg| pkg.manifest.appearance_kind().is_some()) {
+            self.reload_appearance()?;
+        }
         let mut selection = self.appearance.clone();
         let mut changed = false;
         for kind in Kind::SELECTABLE {
@@ -376,16 +426,25 @@ impl LocalPlugins {
             }
         }
         if changed {
+            let previous = self.appearance.clone();
             self.save_appearance(selection)?;
+            return Ok(Some(previous));
         }
+        Ok(None)
+    }
+
+    fn reload_appearance(&mut self) -> Result<()> {
+        self.appearance = super::read_preference(&self.dir.join(Selection::FILE), 512)?;
+        self.appearance.personal = Personal::read(&self.dir);
+        self.retain_available_appearance();
         Ok(())
     }
 
-    fn save_appearance(&mut self, selection: Selection) -> Result<()> {
+    pub(super) fn save_appearance(&mut self, selection: Selection) -> Result<()> {
         crate::model::atomic_write(
             &self.dir.join(Selection::FILE),
             &serde_json::to_vec(&selection)?,
-        )?;
+        ).map_err(|e| super::plugin_file_error(&e))?;
         self.appearance = selection;
         Ok(())
     }
@@ -404,23 +463,30 @@ impl LocalPlugins {
             Kind::Skin => &self.appearance.skin,
             Kind::Icon => &self.appearance.icon,
             Kind::Pet => &self.appearance.pet,
+            Kind::PetBody => &self.appearance.pet_body,
+            Kind::Lyrics => &self.appearance.lyrics,
             Kind::Font => return None,
         }
         .as_deref()?;
+        if kind == Kind::Lyrics && id == PERSONAL && self.appearance.personal.is_some() {
+            return Some(PERSONAL);
+        }
         self.appearance_package(id, kind).map(|_| id)
     }
 
     pub(crate) fn appearance_choices(&self, kind: Kind) -> impl Iterator<Item = (&str, &str)> {
-        self.records.keys().filter_map(move |id| {
-            self.appearance_package(id, kind)
-                .map(|package| (id.as_str(), package.manifest.name.as_str()))
-        })
+        let personal = (kind == Kind::Lyrics && self.appearance.personal.is_some())
+            .then_some((PERSONAL, crate::tr!("个人配色", "My colors")));
+        personal.into_iter().chain(self.records.keys().filter_map(move |id| {
+            self.appearance_package(id, kind).map(|package| (id.as_str(), package.manifest.name.as_str()))
+        }))
     }
 
     pub(crate) fn select_appearance(&mut self, kind: Kind, id: Option<&str>) -> Result<()> {
-        if id.is_some_and(|id| self.appearance_package(id, kind).is_none()) {
+        if id.is_some_and(|id| !self.appearance_choices(kind).any(|(key, _)| key == id)) {
             return Err(fail("所选外观资源包未安装或未启用"));
         }
+        if self.appearance.unreadable { self.reload_appearance()?; }
         let mut selection = self.appearance.clone();
         let slot = selection.get(kind).ok_or_else(|| fail("画布字体随字体包启用"))?;
         if slot.as_deref() == id {
@@ -431,6 +497,9 @@ impl LocalPlugins {
     }
 
     fn active_appearance(&self, kind: Kind) -> Option<&Pack> {
+        if kind == Kind::Lyrics && self.appearance_id(kind)? == PERSONAL {
+            return Some(&self.appearance.personal.as_ref()?.pack);
+        }
         self.appearance_package(self.appearance_id(kind)?, kind)?
             .appearance
             .get()
@@ -466,6 +535,25 @@ impl LocalPlugins {
         }
     }
 
+    pub(crate) fn appearance_lyrics(&self) -> (Option<egui::Color32>, Option<egui::Color32>) {
+        match self.active_appearance(Kind::Lyrics) {
+            Some(Pack::Lyrics(pack)) => (pack.active, pack.inactive),
+            _ => (None, None),
+        }
+    }
+
+    pub(crate) fn lyrics_surface(&self,island:bool) -> Option<&crate::lyrics_style::Surface> {
+        let Pack::Lyrics(pack)=self.active_appearance(Kind::Lyrics)? else {return None;};
+        if island {pack.island.as_ref()} else {pack.expanded.as_ref()}
+    }
+
+    pub(crate) fn appearance_pet_body(&self) -> Option<Arc<super::pet_body::Body>> {
+        match self.active_appearance(Kind::PetBody)? {
+            Pack::PetBody(body) => Some(body.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn appearance_picker(
         &mut self,
         ui: &mut egui::Ui,
@@ -484,17 +572,27 @@ impl LocalPlugins {
         }
         let built_in = skin.as_deref().copied();
         let current = self.appearance_id(kind);
-        let title = current
-            .and_then(|id| self.appearance_package(id, kind))
-            .map_or_else(
-                || built_in.map_or("内置", Skin::label),
-                |pkg| pkg.manifest.name.as_str(),
-            );
+        let title = self.appearance_choices(kind).find(|(id, _)| Some(*id) == current)
+            .map_or_else(|| built_in.map_or(crate::tr!("内置", "Built-in"), Skin::label), |(_, name)| name);
         let initial = current.map_or(Choice::BuiltIn(built_in), |id| Choice::Plugin(id.into()));
         let mut selection = initial.clone();
         let label = kind.label();
+        let body = if kind == Kind::PetBody { self.appearance_pet_body() } else { None };
         crate::extras::settings_control_row(ui, label, 68.0, |ui| {
             ui.horizontal(|ui| {
+                if let Some(body) = &body {
+                    let (_, rect) = ui.allocate_space(egui::vec2(40.0, 28.0));
+                    let id = ui.make_persistent_id("pet-body-preview");
+                    let mut player = ui.data_mut(|data| {
+                        data.get_temp::<super::pet_body::Player>(id).unwrap_or_default()
+                    });
+                    player.draw(body, ui.painter(), rect, crate::pet::PetState::Awake, 0.0);
+                    ui.data_mut(|data| data.insert_temp(id, player));
+                } else if kind == Kind::PetBody {
+                    ui.data_mut(|data| data.remove::<super::pet_body::Player>(
+                        ui.make_persistent_id("pet-body-preview"),
+                    ));
+                }
                 egui::ComboBox::from_id_salt(label)
                     .selected_text(title)
                     .width((ui.available_width() - 40.0).clamp(90.0, 220.0))
@@ -509,7 +607,7 @@ impl LocalPlugins {
                                 );
                             }
                         } else {
-                            ui.selectable_value(&mut selection, Choice::BuiltIn(None), "内置");
+                            ui.selectable_value(&mut selection, Choice::BuiltIn(None), crate::tr!("内置", "Built-in"));
                         }
                         ui.separator();
                         for (id, name) in choices {
@@ -519,11 +617,11 @@ impl LocalPlugins {
                                     Choice::Plugin(id.into()),
                                     name,
                                 );
-                                super::ui::plugin_tag(ui);
+                                if id != PERSONAL { super::ui::plugin_tag(ui); }
                             });
                         }
                     });
-                if current.is_some() {
+                if current.is_some_and(|id| id != PERSONAL) {
                     super::ui::plugin_tag(ui);
                 }
             })

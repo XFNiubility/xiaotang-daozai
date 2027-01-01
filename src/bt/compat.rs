@@ -12,6 +12,20 @@ const BUILTIN: &[u8] = include_bytes!("../../assets/builtin-usb-receivers.json")
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BatteryProtocol {
     CompX,
+    CompXKeyboard,
+    VgnV98Pro,
+    Fa70Windows,
+    BeitongKp40e,
+    RapooVt9MaxV2,
+    AulaSc580,
+    AulaL9,
+    MachenikeM721,
+    AresonFa7c,
+    IkfV11,
+    ZhuAudioZg4,
+    MchoseK87V3,
+    InphicIn10,
+    InphicOm6239,
     LogitechHidpp20,
     EndgameXm2we,
     HyperXCloudIiCore,
@@ -23,6 +37,9 @@ pub(super) enum BatteryProtocol {
     Vaxee4k,
     MchoseM7Ultra,
     MchoseA5ProMax,
+    Haute4ds,
+    RogOmni,
+    AlienwareAw610m,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +140,9 @@ impl ReceiverTable {
             }
             let battery_protocol = match receiver.battery_protocol.as_deref() {
                 Some("compx") => Some(BatteryProtocol::CompX),
+                Some("compx-keyboard") => Some(BatteryProtocol::CompXKeyboard),
+                Some("inphic-in10") => Some(BatteryProtocol::InphicIn10),
+                Some("inphic-om6239") => Some(BatteryProtocol::InphicOm6239),
                 Some("logitech-hidpp-2") => Some(BatteryProtocol::LogitechHidpp20),
                 Some("endgame-xm2we") => Some(BatteryProtocol::EndgameXm2we),
                 Some("hyperx-cloud-ii-core") => Some(BatteryProtocol::HyperXCloudIiCore),
@@ -134,6 +154,7 @@ impl ReceiverTable {
                 Some("vaxee-4k") => Some(BatteryProtocol::Vaxee4k),
                 Some("mchose-m7-ultra") => Some(BatteryProtocol::MchoseM7Ultra),
                 Some("mchose-a5-pro-max") => Some(BatteryProtocol::MchoseA5ProMax),
+                Some("alienware-aw610m") => Some(BatteryProtocol::AlienwareAw610m),
                 Some(id)
                     if id.is_empty()
                         || id.len() > 32
@@ -194,35 +215,70 @@ fn valid_text(text: &str, max: usize) -> bool {
         && !text.chars().any(char::is_control)
 }
 
-/// 供 USB 枚举线程读取当前启用的插件数据。安装状态由集市保存。
+/// 供无线设备采集线程读取当前启用的插件数据。安装状态由集市保存。
 #[derive(Clone, Default)]
-pub struct Store(
-    Arc<Mutex<Option<Arc<Package>>>>,
-    #[cfg(windows)] Option<super::halo_component::Component>,
-);
+pub struct Store {
+    package: Arc<Mutex<Option<Arc<Package>>>>,
+    #[cfg(windows)] component: Option<super::halo_component::Component>,
+    #[cfg(windows)] request: Arc<Mutex<Option<MatchRequest>>>,
+    usb: Arc<Mutex<Option<(std::time::Instant, Arc<[String]>)>>>,
+}
+
+#[cfg(windows)]
+type MatchRequest = std::sync::mpsc::Sender<Vec<super::Candidate>>;
 
 impl Store {
+    #[cfg(all(windows, feature = "sdk-js"))]
+    pub(crate) fn request_match(&self) -> std::sync::mpsc::Receiver<Vec<super::Candidate>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.request.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_match_request(&self) -> Option<MatchRequest> {
+        self.request.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     #[cfg(windows)]
     pub(crate) fn with_component(mut self, component: super::halo_component::Component) -> Self {
-        self.1 = Some(component);
+        self.component = Some(component);
         self
     }
 
     #[cfg(windows)]
     pub(super) fn component(&self) -> Option<&super::halo_component::Component> {
-        self.1.as_ref()
+        self.component.as_ref()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn airpods_enabled(&self) -> bool {
+        self.package().is_some() && self.component().is_some_and(|component| component.status().enabled)
     }
 
     #[cfg(any(test, all(windows, feature = "sdk-js")))]
     pub(crate) fn set(&self, package: Option<Package>) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = package.map(Arc::new);
+        *self.package.lock().unwrap_or_else(|error| error.into_inner()) = package.map(Arc::new);
     }
 
     pub(crate) fn package(&self) -> Option<Arc<Package>> {
-        self.0
+        self.package
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// 复用 USB 工作线程的设备列表，界面绘制时无需枚举硬件。
+    pub(crate) fn set_usb_instances(&self, instances: Vec<String>, now: std::time::Instant) {
+        *self.usb.lock().unwrap_or_else(|error|error.into_inner())=Some((now,instances.into()));
+    }
+    pub(crate) fn usb_instances_at(&self, now: std::time::Instant)->Arc<[String]> {
+        self.usb.lock().unwrap_or_else(|error|error.into_inner()).as_ref()
+            .filter(|(at,_)|now.saturating_duration_since(*at)<=std::time::Duration::from_secs(6))
+            .map(|(_,instances)|instances.clone()).unwrap_or_default()
+    }
+    pub(crate) fn clear_usb_instances(&self) {
+        *self.usb.lock().unwrap_or_else(|error|error.into_inner())=None;
     }
 }
 
@@ -317,6 +373,9 @@ mod tests {
         assert_eq!(package.battery_protocol("VID_3554&PID_F58A&MI_00"), None);
 
         for (name, protocol) in [
+            ("compx-keyboard", BatteryProtocol::CompXKeyboard),
+            ("inphic-in10", BatteryProtocol::InphicIn10),
+            ("inphic-om6239", BatteryProtocol::InphicOm6239),
             ("endgame-xm2we", BatteryProtocol::EndgameXm2we),
             ("hyperx-cloud-ii-core", BatteryProtocol::HyperXCloudIiCore),
             ("hyperx-cloud-iii-s", BatteryProtocol::HyperXCloudIiiS),

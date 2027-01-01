@@ -1,11 +1,13 @@
 //! Windows PnP 与 BLE 分开读取；慢 GATT 请求不能阻塞连接状态和系统电量。
-use super::{device_kind,state::*};
+use super::{airpods,compat,device_kind,state::*};
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering},mpsc::{self,SyncSender}},time::{Duration,Instant}};
-use windows::{core::{GUID,HSTRING,PCWSTR,RuntimeType},Foundation::{AsyncStatus,IAsyncOperation},Devices::{Bluetooth::{BluetoothCacheMode,BluetoothConnectionStatus,BluetoothDevice,BluetoothLEDevice,GenericAttributeProfile::{GattCommunicationStatus,GattDeviceService}},Enumeration::DeviceInformation},Storage::Streams::DataReader};
+use windows::{core::{GUID,HSTRING,Interface,PCWSTR,RuntimeType},Foundation::{AsyncStatus,Collections::IIterable,IAsyncOperation,IPropertyValue},Devices::{Bluetooth::{BluetoothAddressType,BluetoothCacheMode,BluetoothConnectionStatus,BluetoothDevice,BluetoothLEDevice,GenericAttributeProfile::{GattCommunicationStatus,GattDeviceService}},Enumeration::DeviceInformation},Storage::Streams::DataReader};
 use windows::Win32::{Devices::{DeviceAndDriverInstallation::*,Properties::*},Foundation::HWND,System::WinRT::{RoInitialize,RoUninitialize,RO_INIT_MULTITHREADED}};
 
-struct Apartment;
-impl Apartment {fn new()->Option<Self>{unsafe {RoInitialize(RO_INIT_MULTITHREADED).ok()?;}Some(Self)}}
+mod airpods_monitor;
+
+pub(super) struct Apartment;
+impl Apartment {pub(super) fn new()->Option<Self>{unsafe {RoInitialize(RO_INIT_MULTITHREADED).ok()?;}Some(Self)}}
 impl Drop for Apartment {fn drop(&mut self){unsafe {RoUninitialize();}}}
 
 fn wait<T:RuntimeType+'static>(op:windows::core::Result<IAsyncOperation<T>>,stop:&AtomicBool)->Option<T> {
@@ -21,7 +23,7 @@ fn wait<T:RuntimeType+'static>(op:windows::core::Result<IAsyncOperation<T>>,stop
 }
 
 #[derive(Clone)]
-struct PnpNode {address:String,container:Option<String>,battery:Option<u8>}
+struct PnpNode {address:String,container:Option<String>,battery:Option<u8>,airpods_model:Option<u16>,phone:bool}
 struct DeviceSet(HDEVINFO);
 impl Drop for DeviceSet {fn drop(&mut self){unsafe {let _=SetupDiDestroyDeviceInfoList(self.0);}}}
 
@@ -30,8 +32,18 @@ fn property(set:HDEVINFO,data:&SP_DEVINFO_DATA,key:&DEVPROPKEY)->Option<(DEVPROP
     unsafe {SetupDiGetDevicePropertyW(set,data,key,&mut kind,Some(&mut bytes),Some(&mut size),0).ok()?;}
     Some((kind,bytes.get(..size as usize)?.to_vec()))
 }
+fn is_classic_phone_cod(cod: u32) -> bool {
+    (cod >> 8) & 0x1f == 2
+}
+fn pnp_is_phone(nodes: &[PnpNode], address: Option<&str>, container: Option<&str>, kind: DeviceKind) -> bool {
+    nodes.iter().any(|n| n.phone && (address == Some(n.address.as_str())
+        || kind == DeviceKind::Other && container.is_some_and(|c| n.container.as_deref() == Some(c))))
+}
 fn pnp_nodes()->Option<Vec<PnpNode>> {
     const BATTERY:DEVPROPKEY=DEVPROPKEY{fmtid:GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),pid:2};
+    // DEVPKEY_Bluetooth_ClassOfDevice ({2BD67D8B-8BEB-48D5-87E0-6CDA3428040A}, pid 10)。
+    // 双模手机仅通过 BLE 短连接时可能不上报 BLE 外观码，但同 MAC / 容器的经典蓝牙 PnP 节点保留着 CoD 类别。
+    const CLASS_OF_DEVICE:DEVPROPKEY=DEVPROPKEY{fmtid:GUID::from_u128(0x2bd67d8b_8beb_48d5_87e0_6cda3428040a),pid:10};
     let set=DeviceSet(unsafe {SetupDiGetClassDevsW(None,PCWSTR::null(),HWND::default(),DIGCF_PRESENT|DIGCF_ALLCLASSES).ok()?});
     let mut nodes=vec![];
     for i in 0..u32::MAX {
@@ -42,46 +54,153 @@ fn pnp_nodes()->Option<Vec<PnpNode>> {
         let instance=String::from_utf16_lossy(&text[..(size as usize).saturating_sub(1).min(text.len())]);
         let Some(address)=pnp_address(&instance) else {continue};
         let root = instance.split('\\').nth(1).is_some_and(|s| s.to_ascii_uppercase().starts_with("DEV_"));
+        let classic_root = root && instance.to_ascii_uppercase().starts_with("BTHENUM\\");
         let container=root.then(||property(set.0,&data,&DEVPKEY_Device_ContainerId)).flatten().and_then(|(ty,bytes)|{
             (ty==DEVPROP_TYPE_GUID&&bytes.len()==16&&bytes.iter().any(|b|*b!=0)).then(||bytes.iter().map(|b|format!("{b:02X}")).collect())
         });
         let battery=property(set.0,&data,&BATTERY).and_then(|(ty,bytes)|{
             (ty==DEVPROP_TYPE_BYTE&&bytes.len()==1).then(||bytes[0]).filter(|v|*v<=100)
         });
-        nodes.push(PnpNode{address,container,battery});
+        let phone = classic_root
+            && property(set.0, &data, &CLASS_OF_DEVICE)
+                .and_then(|(ty, bytes)| (ty == DEVPROP_TYPE_UINT32 && bytes.len() == 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+                .is_some_and(is_classic_phone_cod);
+        nodes.push(PnpNode{address,container,battery,airpods_model:airpods_pnp_model(&instance),phone});
     }
     Some(nodes)
 }
 
-fn discover(previous:&[Target],nodes:&[PnpNode],stop:&AtomicBool)->Option<Vec<Endpoint>> {
+fn airpods_pnp_model(instance:&str)->Option<u16> {
+    // 0001 表示蓝牙 SIG 厂商 ID，004C 是 Apple。只认远端经典蓝牙服务的型号。
+    let upper=instance.to_ascii_uppercase();
+    let hardware=upper.strip_prefix("BTHENUM\\{")?.split('\\').next()?;
+    let (_,pid)=hardware.split_once("}_VID&0001004C_PID&")?;
+    if pid.len()!=4 {return None;}
+    u16::from_str_radix(pid,16).ok().filter(|id|airpods::supports_model(*id))
+}
+
+const BLUETOOTH_VENDOR:&str="System.DeviceInterface.Bluetooth.VendorId";
+const BLUETOOTH_PRODUCT:&str="System.DeviceInterface.Bluetooth.ProductId";
+const BLUETOOTH_MAJOR_CLASS:&str="System.Devices.Aep.Bluetooth.Cod.Major";
+const BLUETOOTH_LE_CATEGORY:&str="System.Devices.Aep.Bluetooth.Le.Appearance.Category";
+
+fn uint16_property(info:&DeviceInformation,name:&str)->Option<u16> {
+    info.Properties().ok()?.Lookup(&HSTRING::from(name)).ok()?.cast::<IPropertyValue>().ok()?.GetUInt16().ok()
+}
+
+fn airpods_model(info:&DeviceInformation,address:Option<&str>,nodes:&[PnpNode])->Option<u16> {
+    match uint16_property(info,BLUETOOTH_VENDOR) {
+        Some(airpods::APPLE_COMPANY_ID) => {
+            if let Some(model)=uint16_property(info,BLUETOOTH_PRODUCT).filter(|model|*model!=0) {
+                return airpods::supports_model(model).then_some(model);
+            }
+        }
+        Some(0)|None => {},
+        Some(_) => return None,
+    }
+    let address=address?;
+    let mut models=nodes.iter().filter(|n|n.address==address).filter_map(|n|n.airpods_model);
+    let model=models.next()?;
+    models.all(|other|other==model).then_some(model)
+}
+
+fn connected_selector(selector:&HSTRING)->HSTRING {
+    HSTRING::from(format!("({selector}) AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"))
+}
+
+// 监听只标记变化。经典与低功耗蓝牙仍一起取完整快照，避免把单条事件误作断开。
+struct ConnectionWatch {
+    watchers: Vec<windows::Devices::Enumeration::DeviceWatcher>,
+    changed: Arc<AtomicBool>,
+}
+impl ConnectionWatch {
+    fn start()->Option<Self> {
+        use windows::Foundation::TypedEventHandler;
+        let mut watch=Self{watchers:Vec::new(),changed:Arc::default()};
+        for selector in [
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?,
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?,
+        ] {
+            let watcher=DeviceInformation::CreateWatcherAqsFilter(&connected_selector(&selector)).ok()?;
+            let added=watch.changed.clone();
+            watcher.Added(&TypedEventHandler::new(move|_,_|{added.store(true,Ordering::Release);Ok(())})).ok()?;
+            let changed=watch.changed.clone();
+            let updated=TypedEventHandler::new(move|_,_|{changed.store(true,Ordering::Release);Ok(())});
+            watcher.Updated(&updated).ok()?;
+            watcher.Removed(&updated).ok()?;
+            watcher.Start().ok()?;
+            watch.watchers.push(watcher);
+        }
+        Some(watch)
+    }
+
+    fn needs_scan(&self)->bool {
+        use windows::Devices::Enumeration::DeviceWatcherStatus;
+        self.changed.swap(false,Ordering::AcqRel) ||
+            self.watchers.iter().any(|w|w.Status().ok()!=Some(DeviceWatcherStatus::EnumerationCompleted))
+    }
+}
+impl Drop for ConnectionWatch {
+    fn drop(&mut self){for watcher in &self.watchers {let _=watcher.Stop();}}
+}
+
+#[derive(Default)]
+struct Discovery { last:Option<(Instant,bool)> }
+impl Discovery {
+    fn needed(&mut self,now:Instant,changed:bool,enhanced:bool)->bool {
+        if changed || self.last.is_none_or(|(at,mode)|mode!=enhanced || now.saturating_duration_since(at)>=Duration::from_secs(30)) {
+            self.last=None;
+            return true;
+        }
+        false
+    }
+    fn success(&mut self,now:Instant,enhanced:bool){self.last=Some((now,enhanced));}
+}
+
+fn discover<'a>(previous:&[Endpoint],nodes:impl Fn(bool)->&'a [PnpNode],stop:&AtomicBool,enhanced:bool)->Option<Vec<Endpoint>> {
     let selectors=[(false,BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?),
         (true,BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?)];
     let mut found=vec![];
     for (ble,selector) in selectors {
-        let selector=HSTRING::from(format!("({selector}) AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True"));
+        let category=if ble {BLUETOOTH_LE_CATEGORY} else {BLUETOOTH_MAJOR_CLASS};
+        let mut properties=vec![HSTRING::from(category)];
+        if enhanced {properties.extend([HSTRING::from(BLUETOOTH_VENDOR),HSTRING::from(BLUETOOTH_PRODUCT)]);}
+        let properties=IIterable::<HSTRING>::try_from(properties).ok();
+        let selector=connected_selector(&selector);
         // 任何一个传输枚举失败，都不把不完整快照当作设备断开。
-        let infos=wait(DeviceInformation::FindAllAsyncAqsFilter(&selector),stop)?;
+        let infos=properties.as_ref().and_then(|properties| {
+            wait(DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector,properties),stop)
+        }).or_else(||wait(DeviceInformation::FindAllAsyncAqsFilter(&selector),stop))?;
         for index in 0..infos.Size().ok()? {
             let Ok(info)=infos.GetAt(index) else {continue};
             let Ok(id)=info.Id() else {continue};
             let native_id=id.to_string();
-            let cached=previous.iter().find(|t|t.endpoint.id==native_id);
+            let cached=previous.iter().find(|endpoint|endpoint.id==native_id);
             let name=info.Name().ok().map(|s|s.to_string()).filter(|s|!s.trim().is_empty())
-                .or_else(||cached.map(|t|t.endpoint.name.clone()));
+                .or_else(||cached.map(|endpoint|endpoint.name.clone()));
             let Some(name)=name else {continue};
-            let (address,kind)=if let Some(old)=cached.filter(|t|t.endpoint.address.is_some()) {(old.endpoint.address.clone(),old.endpoint.kind)}else{
-                let (address,class)=if ble {
+            let paired=enhanced&&info.Pairing().and_then(|p|p.IsPaired()).unwrap_or(false);
+            let (address,kind,address_type)=if let Some(old)=cached.filter(|endpoint|endpoint.address.is_some()&&(!ble||!paired||endpoint.paired_address_type.is_some())) {
+                let kind=if old.kind==DeviceKind::Other {device_kind(&name,!ble,None)} else {old.kind};
+                (old.address.clone(),kind,if ble {old.paired_address_type} else {Some(BluetoothAddressType::Public)})
+            }else{
+                let (address,class,address_type)=if ble {
                     if let Some(device)=wait(BluetoothLEDevice::FromIdAsync(&id),stop){
-                        let result=(device.BluetoothAddress().ok(),device.Appearance().ok().and_then(|v|v.RawValue().ok()).map(u32::from));let _=device.Close();result
-                    }else{(None,None)}
+                        let result=(device.BluetoothAddress().ok(),device.Appearance().ok().and_then(|v|v.RawValue().ok()).map(u32::from),device.BluetoothAddressType().ok());let _=device.Close();result
+                    }else{(None,None,None)}
                 }else if let Some(device)=wait(BluetoothDevice::FromIdAsync(&id),stop){
-                    let result=(device.BluetoothAddress().ok(),device.ClassOfDevice().ok().and_then(|v|v.RawValue().ok()));let _=device.Close();result
-                }else{(None,None)};
+                    let result=(device.BluetoothAddress().ok(),device.ClassOfDevice().ok().and_then(|v|v.RawValue().ok()),Some(BluetoothAddressType::Public));let _=device.Close();result
+                }else{(None,None,None)};
                 let address=address.and_then(|a|normalize_address(&format!("{a:012X}"))).or_else(||normalize_address(native_id.rsplit('-').next().unwrap_or_default()));
-                (address,device_kind(&name,!ble,class))
+                (address,device_kind(&name,!ble,class),address_type)
             };
+            let nodes=nodes(cached.is_none());
             let container=address.as_ref().and_then(|a|nodes.iter().find(|n|&n.address==a&&n.container.is_some())).and_then(|n|n.container.clone());
-            found.push(Endpoint{id:native_id,address,container,name,kind,ble});
+            let kind=if uint16_property(&info,category)==Some(if ble {1} else {2})
+                || pnp_is_phone(nodes, address.as_deref(), container.as_deref(), kind)
+            {DeviceKind::Phone} else {kind};
+            let airpods_model=if paired {airpods_model(&info,address.as_deref(),nodes)} else {None};
+            found.push(Endpoint{id:native_id,address,container,name,kind,ble,airpods_model,paired_address_type:address_type.filter(|_|paired)});
         }
     }
     Some(found)
@@ -157,7 +276,7 @@ fn windows_samples(targets:&[Target],nodes:&[PnpNode],now:Instant)->Vec<Sample> 
         reading:BatteryReading::new(percent,BatterySource::Windows,now,None)}).collect()
 }
 
-pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>) {
+pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>,store:compat::Store,airpods_active:Arc<AtomicBool>) {
     let Some(_apartment)=Apartment::new() else {return};
     let (jobs,requests)=mpsc::sync_channel::<Vec<Target>>(1);
     let (results,readings)=mpsc::sync_channel::<Sample>(128);
@@ -174,25 +293,62 @@ pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>) {
         }
     }).ok();
     let mut state=State::default();let mut nodes=vec![];let mut schedule=PollSchedule::default();
+    let mut airpods=airpods_monitor::Monitor::default();
+    let airpods_enabled=||airpods_active.load(Ordering::Relaxed)&&store.airpods_enabled();
+    let mut published_airpods=false;
+    let watch=ConnectionWatch::start();
+    let mut scan=Discovery::default();
     while !stop.load(Ordering::Relaxed){
         let now=Instant::now();
         let due=schedule.due(now);
-        let mut fresh_nodes=if due {pnp_nodes()}else{None};
-        if let Some(found)=&fresh_nodes {nodes=found.clone();}
-        if let Some(found)=discover(&state.targets(),&nodes,&stop){
-            state.discover(found,now);let targets=state.targets();
+        // 无连接时不用扫描全机 PnP；发现新设备和读取电量时共用本轮新快照。
+        let fresh_nodes=std::cell::OnceCell::new();
+        let device_nodes=|new_device:bool|->&[PnpNode]{
+            if due||new_device {fresh_nodes.get_or_init(pnp_nodes);}
+            fresh_nodes.get().and_then(Option::as_deref).unwrap_or(&nodes)
+        };
+        let enhanced=airpods_enabled();
+        let changed=watch.as_ref().is_none_or(ConnectionWatch::needs_scan);
+        let ready=if scan.needed(now,changed||due,enhanced) {
+            discover(state.endpoints(),device_nodes,&stop,enhanced).map(|found|{
+                state.discover(found,now);
+                scan.success(now,enhanced);
+            }).is_some()
+        }else{true};
+        if ready {
+            let targets=state.targets();
             let ids:Vec<_>=targets.iter().map(|t|(t.endpoint.id.clone(),t.session)).collect();
             if schedule.begin_read(now,ids) {
                 // 新连接需要重新查询，不能把上轮缓存重新打上当前时间。
-                if !due {fresh_nodes=pnp_nodes();}
-                if let Some(fresh)=fresh_nodes{
-                    for sample in windows_samples(&targets,&fresh,Instant::now()) {state.ingest(sample);}
-                    nodes=fresh;
+                if !targets.is_empty() {
+                    if let Some(fresh)=fresh_nodes.get_or_init(pnp_nodes){
+                        for sample in windows_samples(&targets,fresh,Instant::now()) {state.ingest(sample);}
+                    }
                 }
-                let _=jobs.try_send(targets);
+                let _=jobs.try_send(targets.clone());
             }
+            if let Some(Some(fresh))=fresh_nodes.into_inner(){nodes=fresh;}
             while let Ok(reading)=readings.try_recv(){state.ingest(reading);}
-            if matches!(tx.try_send(state.devices(Instant::now())),Err(mpsc::TrySendError::Disconnected(_))){break;}
+            let now=Instant::now();
+            let mut devices=state.devices(now);
+            airpods.update(enhanced&&airpods_enabled(),&targets,&mut devices,&stop,now);
+            let has_airpods=devices.iter().any(|device|device.airpods.is_some());
+            match tx.try_send(devices) {
+                Ok(())=>published_airpods=has_airpods,
+                Err(mpsc::TrySendError::Disconnected(_))=>break,
+                Err(mpsc::TrySendError::Full(_))=>{}
+            }
+        } else {
+            let now=Instant::now();
+            airpods.update(false,&[],&mut [],&stop,now);
+            // 保留最近一次连接态，枚举失败时也要撤掉已经停止采集的增强读数。
+            if published_airpods {
+                match tx.try_send(state.devices(now)) {
+                    Ok(())=>published_airpods=false,
+                    Err(mpsc::TrySendError::Disconnected(_))=>break,
+                    Err(mpsc::TrySendError::Full(_))=>{}
+                }
+            }
         }
         for _ in 0..20 {if stop.load(Ordering::Relaxed){break;}std::thread::sleep(Duration::from_millis(100));}
     }
@@ -202,6 +358,32 @@ pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_connections_skip_enumeration_until_a_change_or_fallback() {
+        let now=Instant::now();
+        let later=now+Duration::from_secs(2);
+        let mut scan=Discovery::default();
+        assert!(scan.needed(now,false,false), "首次必须有完整快照");
+        scan.success(now,false);
+        assert!(!scan.needed(later,false,false), "设备无变化时复用连接状态");
+        assert!(scan.needed(later,true,false), "任一传输变化或监听中断时恢复枚举");
+        assert!(scan.needed(later,false,false), "枚举失败不能吞掉变化");
+        scan.success(later,false);
+        assert!(scan.needed(later,false,true), "增强功能变化时重新获取型号");
+        scan.success(later,true);
+        assert!(!scan.needed(later,false,true));
+        assert!(scan.needed(later+Duration::from_secs(30),false,true), "漏报时定期校正");
+    }
+
+    #[test]
+    fn bluetooth_discovery_requires_both_pairing_and_connection() {
+        let filter=connected_selector(&HSTRING::from("classic OR ble")).to_string();
+        assert!(filter.starts_with("(classic OR ble) AND "));
+        for key in ["IsConnected","IsPaired"] {
+            assert!(filter.contains(&format!(" AND System.Devices.Aep.{key}:=System.StructuredQueryType.Boolean#True")), "{filter}");
+        }
+    }
 
     #[test]
     fn bluetooth_poll_interval_and_reconnect() {
@@ -235,10 +417,10 @@ mod tests {
         let now=Instant::now();
         let mut state=State::default();
         let ep=|id:&str,addr:&str|Endpoint{id:id.into(),name:id.into(),address:Some(addr.into()),
-            kind:DeviceKind::Other,container:Some("group".into()),ble:true};
+            kind:DeviceKind::Other,container:Some("group".into()),ble:true,airpods_model:None,paired_address_type:None};
         state.discover(vec![ep("a","001122334455"),ep("b","001122334456")],now);
         let targets=state.targets();
-        let node=|addr:&str,battery|PnpNode{address:addr.into(),battery,container:None};
+        let node=|addr:&str,battery|PnpNode{address:addr.into(),battery,container:None,airpods_model:None,phone:false};
         let nodes=[node("001122334455",None),node("001122334456",Some(32)),node("001122334455",Some(70)),node("001122334457",Some(1))];
         let mut samples=windows_samples(&targets,&nodes,now);
         assert_eq!(samples.len(),1);
@@ -253,9 +435,49 @@ mod tests {
     }
 
     #[test]
+    fn ble_phone_inherits_classic_pnp_class_of_device() {
+        // 一加 Ace 6T 实测经典蓝牙 ClassOfDevice = 5915148 (0x5A020C, Major=2 Phone)。
+        assert!(is_classic_phone_cod(0x5A020C));
+        assert!(!is_classic_phone_cod(0x240418)); // 耳机 Audio/Video
+        assert!(!is_classic_phone_cod(0x0508));   // 手柄 Peripheral
+        let nodes = [
+            PnpNode {
+                address: "AABBCCDDEE01".into(),
+                container: Some("11223344556677889900AABBCCDDEEFF".into()),
+                battery: None,
+                airpods_model: None,
+                phone: is_classic_phone_cod(0x5A020C),
+            },
+            PnpNode {
+                address: "AABBCCDDEE02".into(),
+                container: Some("FFEEDDCCBBAA00998877665544332211".into()),
+                battery: Some(90),
+                airpods_model: None,
+                phone: is_classic_phone_cod(0x240418),
+            },
+        ];
+        assert!(pnp_is_phone(&nodes, Some("AABBCCDDEE01"), None, DeviceKind::Other));
+        let group = nodes[0].container.as_deref();
+        assert!(pnp_is_phone(&nodes, Some("AABBCCDDEE03"), group, DeviceKind::Other));
+        assert!(pnp_is_phone(&nodes, None, group, DeviceKind::Other));
+        assert!(!pnp_is_phone(&nodes, Some("AABBCCDDEE02"), group, DeviceKind::Earbuds));
+        assert!(!pnp_is_phone(&nodes, Some("AABBCCDDEE02"), nodes[1].container.as_deref(), DeviceKind::Other));
+    }
+
+    #[test]
+    fn airpods_model_from_pnp_requires_apple_bluetooth_vendor() {
+        let suffix=r"\7&331D6FF8&0&AABBCCDDEE01_C00000000";
+        let instance=|vendor,product|format!("BTHENUM\\{{0000110E-0000-1000-8000-00805F9B34FB}}_VID&{vendor}_PID&{product}{suffix}");
+        assert_eq!(airpods_pnp_model(&instance("0001004c","2024")),Some(0x2024));
+        assert_eq!(airpods_pnp_model(&instance("0002004C","2024")),None);
+        assert_eq!(airpods_pnp_model(&instance("0001000A","2024")),None);
+        assert_eq!(airpods_pnp_model(&instance("0001004C","FFFF")),None);
+    }
+
+    #[test]
     #[ignore="按需读取本机已连接设备，等待两个来源返回"]
     fn bluetooth_live_sources(){
-        let service=crate::bt::spawn();let start=std::time::Instant::now();let mut snapshots=0;
+        let service=crate::bt::spawn(compat::Store::default());let start=std::time::Instant::now();let mut snapshots=0;
         while start.elapsed()<std::time::Duration::from_secs(20){
             if let Ok(devices)=service.rx.recv_timeout(std::time::Duration::from_secs(1)){
                 snapshots+=1;

@@ -32,6 +32,74 @@ fn showing(h:&mut H,media:&NowPlaying,lrc:&str){
     h.frame(vec![]);
 }
 
+#[cfg(feature="sdk-js")]
+#[test]
+fn music_page_applies_only_the_selected_lyrics_palette() {
+    use crate::sdk_spike::local::appearance_assets::Kind;
+    use eframe::egui::Color32;
+    use std::fs;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut h = H::new();
+    let dir = crate::model::config_dir().join("test-lyrics-palette");
+    let manifest = dir.join("plugin.json");
+    let id = "test.music-palette";
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cover.png"), include_bytes!("../spike/examples/celadon-skin/cover.png")).unwrap();
+    fs::write(dir.join("lyrics.json"), r##"{"active":"#FFC069","inactive":"#9EA8B5"}"##).unwrap();
+    fs::write(&manifest, serde_json::json!({
+        "id": id, "name": "示例歌词配色", "author": "验收", "version": "1.0.0", "api": 1,
+        "runtime": "assets", "owner": "appearance", "entry": "lyrics.json", "cover": "cover.png",
+        "capabilities": ["appearance.lyrics"], "dataVersion": 1, "permissions": {}, "settings": [],
+    }).to_string()).unwrap();
+    h.app.plugins.install(&manifest).unwrap();
+    h.app.plugins.enable(id, true).unwrap();
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    showing(
+        &mut h, &song("QQMusic.exe", "试听", "验收", 180.0),
+        "[00:05]当前歌词\n[00:09]下一句歌词",
+    );
+    h.hover(H::local(250.0, 65.0), 0.65);
+    let color = |h: &H, line: &str| -> Color32 {
+        h.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == line => {
+                Some(text.override_text_color.unwrap_or(text.fallback_color))
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("未绘制歌词 {line}"))
+    };
+    assert_eq!(color(&h, "当前歌词"), crate::theme::WHITE);
+    h.app.plugins.select_appearance(Kind::Lyrics, Some(id)).unwrap();
+    h.frame(vec![]);
+    assert_eq!(color(&h, "当前歌词"), Color32::from_rgb(255, 192, 105));
+    assert_eq!(color(&h, "下一句歌词"), Color32::from_rgb(158, 168, 181).gamma_multiply(0.65));
+    h.app.plugins.select_appearance(Kind::Lyrics, None).unwrap();
+    h.frame(vec![]);
+    assert_eq!(color(&h, "当前歌词"), crate::theme::WHITE);
+}
+
+#[test]
+fn spotify_store_lyrics_follow_progress_and_clear_on_track_change(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();lyrics_on(&mut h);
+    let (release,_)=busy(&mut h);
+    let source="SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+    h.media=song(source,"测试曲","",120.0);h.frame(vec![]);
+    assert_eq!(h.app.media.source,source);
+    h.media.artist="测试歌手".into();h.frame(vec![]);
+    assert!(h.app.ly.pending.is_some() && h.app.ly.key=="测试曲|测试歌手|120");
+    let (tx,rx)=std::sync::mpsc::channel();
+    h.app.ly.pending=None;h.app.ly.rx=Some(rx);
+    tx.send(Ok((crate::lyrics::parse_lrc("[00:05]第一行\n[00:10]第二行"),false))).unwrap();
+    h.frame(vec![]);
+    assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第一行"));
+    h.media.position=12.0;h.frame(vec![]);
+    assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第二行"));
+    h.media=song(source,"新歌","测试歌手",120.0);h.frame(vec![]);
+    assert!(h.app.island_lyric().is_none());
+    finish(&mut h,release);
+}
+
 #[test]
 fn switching_songs_clears_old_lyrics_immediately_even_while_a_request_is_running(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();lyrics_on(&mut h);
@@ -90,6 +158,63 @@ fn same_title_with_other_version_or_artist_is_a_different_song(){
         showing(&mut h,&song("QQMusic.exe","Track","甲",240.0),"[00:01]原版歌词");
         h.media=next.clone();h.frame(vec![]);
         assert!(h.app.ly.lyrics.is_none(),"{} - {}（{} 秒）不能沿用原版歌词",next.title,next.artist,next.duration);
+        finish(&mut h,release);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn delayed_player_cache_does_not_clear_online_lyrics_or_restart_online_searches() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (source,id,late) in [("bodian_pc.exe",Some(27),false),("bodian_pc.exe",Some(27),true),("KwMusic.exe",None,false)] {
+        let mut h=H::new();
+        let (release,_)=busy(&mut h);
+        let mut track=song(source,"测试曲","测试歌手",150.0);
+        track.song_id=id;
+        showing(&mut h,&track,"[00:01]在线歌词");
+        lyrics_on(&mut h);
+        if !late {
+            h.app.ly.song_id=id;
+            h.app.ly.retry_at=Some(h.t);
+        }
+        h.frame(vec![]);
+        assert!(h.app.ly.pending.is_some());
+        assert_eq!(h.app.ly.song_id,id);
+        assert!(!h.app.ly.loading && h.app.ly.lyrics.as_ref().is_some_and(|l|l.lines[0].text=="在线歌词"),
+            "{source} 等待本机缓存时不能闪回加载状态");
+        finish(&mut h,release);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_missing_song_rechecks_only_usable_player_caches_and_stops_at_the_limit() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (source,id,retry) in [("BODIAN_PC.exe",Some(27),true),("bodian_pc.exe",None,false),
+        ("kwmusic.exe",None,true),("Spotify.exe",None,false)] {
+        let mut h=H::new();
+        let (release,_)=busy(&mut h);
+        h.media=song(source,"测试曲","测试歌手",150.0);
+        h.media.song_id=id;
+        h.frame(vec![]);
+        lyrics_on(&mut h);
+        h.app.ly.key="测试曲|测试歌手|150".into();
+        h.app.ly.song_id=id;
+        for _ in 0..=12 {
+            let (tx,rx)=std::sync::mpsc::channel();
+            h.app.ly.pending=None;
+            h.app.ly.rx=Some(rx);
+            tx.send(Err(crate::lyrics::FetchError::NotFound)).unwrap();
+            h.frame(vec![]);
+            let Some(at)=h.app.ly.retry_at else{break;};
+            assert!((at-h.t-5.0).abs()<0.001);
+            h.t=at;
+            h.frame(vec![]);
+            assert!(h.app.ly.pending.is_some() && !h.app.ly.loading);
+            assert_eq!(h.app.ly.error,Some(crate::lyrics::FetchError::NotFound));
+        }
+        assert_eq!(h.app.ly.attempts,if retry{12}else{0},"{source}");
+        assert!(h.app.ly.retry_at.is_none());
         finish(&mut h,release);
     }
 }
@@ -246,4 +371,64 @@ fn artist_filled_in_later_requeries_lyrics_with_the_full_credit(){
     println!("补上歌手后排队的查询：{second:?}，key={}",h.app.ly.key);
     assert_eq!(second,Some(("微风细雨".into(),"邓丽君".into())),"补上歌手后要按完整署名重新查询");
     finish(&mut h,release);
+}
+
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn composable_lyrics_style_draws_timed_segments_and_independent_static_surface() {
+    use crate::sdk_spike::local::appearance_assets::Kind;
+    use eframe::egui::Color32;
+    use std::fs;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    let mut h=H::new();
+    lyrics_on(&mut h);
+    let dir=crate::model::config_dir().join("test-composable-lyrics-style");
+    let manifest=dir.join("plugin.json");
+    let id="test.composable-music-style";
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cover.png"),include_bytes!("../spike/examples/celadon-skin/cover.png")).unwrap();
+    fs::write(dir.join("lyrics.json"),include_str!("../docs/plugins/examples/lyrics-style-composable.json")).unwrap();
+    fs::write(&manifest,serde_json::json!({
+        "id":id,"name":"Composable lyrics","author":"Test","version":"1.0.0","api":1,
+        "runtime":"assets","owner":"appearance","entry":"lyrics.json","cover":"cover.png",
+        "capabilities":["appearance.lyrics"],"dataVersion":1,"permissions":{},"settings":[],
+    }).to_string()).unwrap();
+    h.app.plugins.install(&manifest).unwrap();
+    h.app.plugins.enable(id,true).unwrap();
+    h.app.plugins.select_appearance(Kind::Lyrics,Some(id)).unwrap();
+    let media=song("QQMusic.exe","Test Title","Test Artist",180.0);
+    showing(&mut h,&media,"[00:05]A你\n[00:09]Next");
+    h.app.ly.lyrics.as_mut().unwrap().lines[0].spans=vec![
+        crate::lyrics::TimedSpan{from:0,to:1,start_ms:5000,end_ms:6000},
+        crate::lyrics::TimedSpan{from:1,to:4,start_ms:8000,end_ms:9000},
+    ];
+    let colors=|h:&H| h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text()=="A你" => Some(text.galley.rows.iter()
+            .flat_map(|row|row.visuals.mesh.vertices.iter()).map(|v|v.color).collect::<Vec<_>>()),
+        _=>None,
+    }).flatten().collect::<Vec<_>>();
+    h.frame(vec![]);
+    assert!(colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80),"completed measured segment");
+    assert!(colors(&h).contains(&Color32::from_rgb(0xD1,0xD5,0xDB)),"unstarted measured segment");
+    h.app.ly.lyrics.as_mut().unwrap().lines[0].spans.clear();
+    h.frame(vec![]);
+    let line_colors=colors(&h);
+    assert!(line_colors.iter().any(|c|c.b()>0xE0 && c.r()<0x80),"普通逐行歌词应显示当前句的渐变色");
+    assert!(!line_colors.contains(&Color32::from_rgb(0xD1,0xD5,0xDB)));
+    assert!(h.app.ly.lyrics.as_ref().unwrap().lines[0].spans.is_empty());
+    h.app.settings.island_lyric_style=false;
+    h.frame(vec![]);
+    assert!(!colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80));
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    h.hover(H::local(250.0,65.0),0.65);
+    let static_appearance=|h:&H| h.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text()=="A你" =>
+            text.override_text_color.is_some_and(|c| c==Color32::from_rgb(0x11,0x18,0x27)),
+        _=>false,
+    });
+    assert!(static_appearance(&h),"expanded profile must apply with island styling off");
+    h.app.settings.expanded_lyric_style=false;
+    h.frame(vec![]);
+    assert!(!static_appearance(&h));
 }

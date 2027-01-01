@@ -1,4 +1,5 @@
 //! Windows USB 接收器的 HID 报告传输。
+use super::DeviceKind;
 use std::{ffi::c_void, time::Instant};
 use windows::{
     core::{Owned, HRESULT, PCWSTR},
@@ -44,24 +45,108 @@ impl Drop for Preparsed {
 }
 
 pub(super) fn collections(instance: &str) -> Vec<Collection> {
+    let mut collections = Vec::new();
+    visit_hid_nodes(instance, |node, id, interface| {
+        if hardware_usages(node)
+            .into_iter()
+            .any(|(page, usage)| supported_usage(page, usage, interface))
+        {
+            if let Some(paths) = present_paths(id) {
+                collections.extend(
+                    paths
+                        .split_inclusive(|&unit| unit == 0)
+                        .filter(|path| path.len() > 1 && path.last() == Some(&0))
+                        .filter_map(|path| collection_for(path, interface)),
+                );
+            }
+        }
+    });
+    collections
+}
+
+/// 仅从系统硬件属性读取接口号和用途，不打开设备或读取输入。
+pub(super) fn interface_usages(instance: &str) -> Vec<(Option<u8>, u16, u16)> {
+    let mut usages = Vec::new();
+    visit_hid_nodes(instance, |node, _, interface| {
+        usages.extend(hardware_usages(node).into_iter().map(|(page, usage)| (interface, page, usage)));
+    });
+    usages.sort_unstable();
+    usages.dedup();
+    usages
+}
+
+pub(super) fn receiver_kind(instance: &str) -> Option<DeviceKind> {
+    let mut usages = Vec::new();
+    visit_hid_nodes(instance, |node, _, _| usages.extend(hardware_usages(node)));
+    unambiguous_kind(usages)
+}
+
+fn unambiguous_kind(usages: impl IntoIterator<Item = (u16, u16)>) -> Option<DeviceKind> {
+    let mut found = None;
+    for usage in usages {
+        let kind = match usage {
+            (0x01, 0x02) => DeviceKind::Mouse,
+            (0x01, 0x04 | 0x05) => DeviceKind::Gamepad,
+            (0x01, 0x06 | 0x07) => DeviceKind::Keyboard,
+            (0x0d, 0x02) => DeviceKind::Pen,
+            (0x0d, 0x05) => DeviceKind::Trackpad,
+            _ => continue,
+        };
+        if found.is_some_and(|previous| previous != kind) {
+            return None;
+        }
+        found = Some(kind);
+    }
+    found
+}
+
+/// FA70 会同时枚举键盘、鼠标和厂商接口。只读当前接收器和键盘节点的系统属性。
+pub(super) fn fa70_keyboard_level(instance: &str) -> Option<u8> {
+    let instance = instance.strip_prefix("usb:")?;
+    let suffix = instance.strip_prefix(r"USB\VID_25A7&PID_FA70\")?;
+    if suffix.is_empty() || suffix.contains(['\\', '\0']) { return None; }
+    let root = super::receivers::locate_usb_node(instance)?;
+    let mut keyboards = Vec::new();
+    visit_hid_children(root, |node, _, interface| {
+        if matches!(interface, Some(0 | 1)) && hardware_usages(node).contains(&(1, 6)) {
+            keyboards.push(windows_battery_life(node));
+        }
+    });
+    fa70_level(windows_battery_life(root), &keyboards)
+}
+
+fn windows_battery_life(node: u32) -> Option<u8> {
+    // System.Devices.BatteryLife，单位为百分比。
+    const KEY: DEVPROPKEY = DEVPROPKEY {
+        fmtid: windows::core::GUID::from_u128(0x49cd1f76_5626_4b17_a4e8_18b4aa1a2213),
+        pid: 10,
+    };
+    let mut kind = DEVPROPTYPE::default();
+    let mut value = 0u8;
+    let mut size = 1;
+    let result = unsafe { CM_Get_DevNode_PropertyW(node, &KEY, &mut kind, Some(&mut value), &mut size, 0) };
+    (result == CR_SUCCESS && kind == DEVPROP_TYPE_BYTE && size == 1).then_some(value)
+}
+
+fn fa70_level(receiver: Option<u8>, keyboards: &[Option<u8>]) -> Option<u8> {
+    if keyboards.is_empty() { return None; }
+    let mut levels = receiver.into_iter().chain(keyboards.iter().flatten().copied()).filter(|v| *v <= 100);
+    let first = levels.next()?;
+    levels.all(|v| v == first).then_some(first)
+}
+
+fn visit_hid_nodes(instance: &str, visit: impl FnMut(u32, PCWSTR, Option<u8>)) {
     let instance = instance.strip_prefix("usb:").unwrap_or(instance);
     let instance = instance.to_ascii_uppercase();
     if !instance.starts_with("USB\\VID_") {
-        return Vec::new();
+        return;
     }
-    let instance: Vec<_> = instance.encode_utf16().chain([0]).collect();
-    let mut root = 0;
-    if unsafe {
-        CM_Locate_DevNodeW(
-            &mut root,
-            PCWSTR(instance.as_ptr()),
-            CM_LOCATE_DEVNODE_NORMAL,
-        )
-    } != CR_SUCCESS
-    {
-        return Vec::new();
+    if let Some(root) = super::receivers::locate_usb_node(&instance) {
+        visit_hid_children(root, visit);
     }
-    let mut collections = Vec::new();
+}
+
+fn visit_hid_children(root: u32, mut visit: impl FnMut(u32, PCWSTR, Option<u8>)) {
     let mut pending = vec![(root, None)];
     while let Some((node, parent_interface)) = pending.pop() {
         let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
@@ -88,15 +173,8 @@ pub(super) fn collections(instance: &str) -> Vec<Collection> {
             continue;
         }
         let interface = interface.or(parent_interface);
-        if bus == "HID" && supported_collection(node, interface) {
-            if let Some(paths) = present_paths(PCWSTR(id.as_ptr())) {
-                collections.extend(
-                    paths
-                        .split_inclusive(|&unit| unit == 0)
-                        .filter(|path| path.len() > 1 && path.last() == Some(&0))
-                        .filter_map(|path| collection_for(path, interface)),
-                );
-            }
+        if bus == "HID" {
+            visit(node, PCWSTR(id.as_ptr()), interface);
         }
         let mut child = 0;
         if unsafe { CM_Get_Child(&mut child, node, 0) } == CR_SUCCESS {
@@ -110,7 +188,6 @@ pub(super) fn collections(instance: &str) -> Vec<Collection> {
             }
         }
     }
-    collections
 }
 
 fn present_paths(instance: PCWSTR) -> Option<Vec<u16>> {
@@ -179,11 +256,13 @@ fn collection_for(path: &[u16], interface: Option<u8>) -> Option<Collection> {
 }
 
 fn supported_usage(page: u16, usage: u16, interface: Option<u8>) -> bool {
-    // Cloud III S 的实测输入报告位于接口 3 的这一个集合。它只允许读取。
-    page >= 0xff00 || (page, usage, interface) == (0x01c0, 0x0001, Some(3))
+    // 两个非厂商集合默认只读。Cloud III S 06BE 的电量查询单独校验设备和报告。
+    page >= 0xff00
+        || (page, usage, interface) == (0x01c0, 0x0001, Some(3))
+        || (page, usage, interface) == (0x000a, 0x0000, Some(2))
 }
 
-fn supported_collection(node: u32, interface: Option<u8>) -> bool {
+fn hardware_usages(node: u32) -> Vec<(u16, u16)> {
     let mut kind = DEVPROPTYPE::default();
     let mut ids = [0u16; 512];
     let mut size = std::mem::size_of_val(&ids) as u32;
@@ -199,21 +278,19 @@ fn supported_collection(node: u32, interface: Option<u8>) -> bool {
     } != CR_SUCCESS
         || kind != DEVPROP_TYPE_STRING_LIST
     {
-        return false;
+        return Vec::new();
     }
     String::from_utf16_lossy(&ids[..size as usize / 2])
         .to_ascii_uppercase()
         .split('\0')
-        .filter_map(|id| id.strip_prefix("HID_DEVICE_UP:")?.split_once("_U:"))
-        .any(|(page, usage)| {
-            let (Ok(page), Ok(usage)) = (
-                u16::from_str_radix(page, 16),
-                u16::from_str_radix(usage, 16),
-            ) else {
-                return false;
-            };
-            supported_usage(page, usage, interface)
+        .filter_map(|id| {
+            let (page, usage) = id.strip_prefix("HID_DEVICE_UP:")?.split_once("_U:")?;
+            Some((
+                u16::from_str_radix(page, 16).ok()?,
+                u16::from_str_radix(usage, 16).ok()?,
+            ))
         })
+        .collect()
 }
 
 fn open_path(path: &[u16], access: u32) -> Option<Owned<HANDLE>> {
@@ -245,7 +322,30 @@ pub(super) struct Handle {
     feature_len: usize,
 }
 
+fn cloud_iii_s_06be_control(instance: &str, interface: Option<u8>, caps: &HIDP_CAPS) -> bool {
+    instance.starts_with(r"usb:USB\VID_03F0&PID_06BE\")
+        && interface == Some(3)
+        && (caps.UsagePage, caps.Usage) == (0x01c0, 1)
+        && caps.InputReportByteLength == 64
+        && caps.OutputReportByteLength == 64
+}
+
 impl Collection {
+    // 06BE 的 0x0C 查询与回复均在 01C0:0001，普通 open() 对此集合仍只读。
+    pub(super) fn open_cloud_iii_s_06be(&self, instance: &str) -> Option<Handle> {
+        let mut caps = HIDP_CAPS::default();
+        if unsafe { HidP_GetCaps(self.preparsed.0, &mut caps) } != HIDP_STATUS_SUCCESS
+            || !cloud_iii_s_06be_control(instance, self.interface, &caps)
+            || !self.has_report(HidP_Input, 0x0c, 64)
+            || !self.has_report(HidP_Output, 0x0c, 64)
+        {
+            return None;
+        }
+        let mut handle = self.open_with_access((GENERIC_READ | GENERIC_WRITE).0)?;
+        handle.output_len = usize::from(caps.OutputReportByteLength);
+        Some(handle)
+    }
+
     pub(super) fn supports_report(&self, id: u8, output: bool) -> bool {
         if output {
             self.has_report(HidP_Output, id, self.output_len)
@@ -273,6 +373,14 @@ impl Collection {
         } else {
             GENERIC_READ.0
         };
+        self.open_with_access(access)
+    }
+
+    pub(super) fn open_read_only(&self) -> Option<Handle> {
+        self.open_with_access(GENERIC_READ.0)
+    }
+
+    fn open_with_access(&self, access: u32) -> Option<Handle> {
         let file = open_path(&self.path, access)?;
         let event = unsafe { Owned::new(CreateEventW(None, true, false, PCWSTR::null()).ok()?) };
         Some(Handle {
@@ -403,12 +511,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fa70_requires_a_keyboard_and_consistent_windows_percentages() {
+        assert_eq!(fa70_level(Some(64), &[]), None);
+        assert_eq!(fa70_level(None, &[None, None]), None);
+        assert_eq!(fa70_level(Some(255), &[Some(101)]), None);
+        assert_eq!(fa70_level(Some(64), &[Some(63)]), None);
+        assert_eq!(fa70_level(None, &[Some(10), Some(70)]), None);
+        assert_eq!(fa70_level(Some(0), &[None]), Some(0));
+        assert_eq!(fa70_level(None, &[None, Some(100)]), Some(100));
+        assert_eq!(fa70_level(Some(64), &[Some(64), Some(64)]), Some(64));
+        for id in [r"usb:USB\VID_25A7&PID_FA70\", r"usb:USB\VID_25A7&PID_FA70&MI_00\A",
+            r"usb:USB\VID_25A7&PID_FA93\A", r"usb:USB\VID_25A7&PID_FA70\A\B"] {
+            assert_eq!(fa70_keyboard_level(id), None);
+        }
+    }
+
+    #[test]
+    fn cloud_iii_s_output_is_limited_to_the_observed_06be_collection() {
+        let id = r"usb:USB\VID_03F0&PID_06BE\TEST";
+        let caps = HIDP_CAPS {
+            UsagePage: 0x01c0,
+            Usage: 1,
+            InputReportByteLength: 64,
+            OutputReportByteLength: 64,
+            ..Default::default()
+        };
+        assert!(cloud_iii_s_06be_control(id, Some(3), &caps));
+        for other in [
+            r"usb:USB\VID_03F0&PID_02CC\TEST",
+            r"usb:USB\VID_03F0&PID_06BE0\TEST",
+            r"usb:USB\VID_1234&PID_06BE\TEST",
+        ] {
+            assert!(!cloud_iii_s_06be_control(other, Some(3), &caps));
+        }
+        for interface in [None, Some(2)] {
+            assert!(!cloud_iii_s_06be_control(id, interface, &caps));
+        }
+        for other in [
+            HIDP_CAPS { UsagePage: 0xff13, ..caps },
+            HIDP_CAPS { Usage: 2, ..caps },
+            HIDP_CAPS { InputReportByteLength: 63, ..caps },
+            HIDP_CAPS { OutputReportByteLength: 0, ..caps },
+            HIDP_CAPS { OutputReportByteLength: 65, ..caps },
+        ] {
+            assert!(!cloud_iii_s_06be_control(id, Some(3), &other));
+        }
+    }
+
+    #[test]
+    fn hid_classification_requires_one_device_type() {
+        for (usage, expected) in [
+            ((1, 2), DeviceKind::Mouse),
+            ((1, 5), DeviceKind::Gamepad),
+            ((1, 6), DeviceKind::Keyboard),
+            ((0x0d, 5), DeviceKind::Trackpad),
+        ] {
+            assert_eq!(unambiguous_kind([usage, usage, (0x0c, 1), (0xff00, 1)]), Some(expected));
+        }
+        assert_eq!(unambiguous_kind([(1, 2), (1, 6)]), None);
+        assert_eq!(unambiguous_kind([(0x0c, 1), (0xff00, 1)]), None);
+    }
+
+    #[test]
     fn hid_collection_keeps_the_observed_nonvendor_input_exception_narrow() {
         assert!(supported_usage(0xff01, 0, Some(1)));
         assert!(supported_usage(0x01c0, 1, Some(3)));
         assert!(!supported_usage(0x01c0, 1, Some(2)));
         assert!(!supported_usage(0x01c0, 1, None));
         assert!(!supported_usage(0x01c0, 2, Some(3)));
+        assert!(supported_usage(0x000a, 0, Some(2)));
+        assert!(!supported_usage(0x000a, 0, Some(1)));
+        assert!(!supported_usage(0x000a, 0, None));
+        assert!(!supported_usage(0x000a, 1, Some(2)));
         assert!(!supported_usage(1, 2, Some(3)));
         assert!(!supported_usage(1, 6, Some(3)));
     }

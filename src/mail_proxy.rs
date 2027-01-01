@@ -8,10 +8,61 @@ const PROXY_RESPONSE_LIMIT: usize = 8 * 1024;
 
 pub(super) fn connect(host: &str, port: u16, use_windows_proxy: bool) -> Result<TcpStream, String> {
     if !use_windows_proxy {
-        return connect_tcp((host, port)).map_err(|error| format!("无法连接 {host}：{error}"));
+        return connect_tcp((host, port)).map_err(|error| connection_error(host, port, &error));
     }
-    let proxy = windows_proxy().ok_or("未检测到可用的 Windows 手动 HTTP 代理，请检查系统代理设置")?;
+    let proxy = windows_proxy().ok_or_else(|| missing_proxy(automatic_proxy()))?;
     connect_via_proxy(host, port, &proxy, PROXY_HANDSHAKE_TIMEOUT)
+}
+
+fn automatic_proxy() -> (bool,bool) {
+    use windows_sys::Win32::{Foundation::GlobalFree,Networking::WinHttp::*};
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    unsafe {
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut config)==0 {return (false,false);}
+        let flags=(!config.lpszAutoConfigUrl.is_null(),config.fAutoDetect!=0);
+        for ptr in [config.lpszAutoConfigUrl,config.lpszProxy,config.lpszProxyBypass]{
+            if !ptr.is_null(){GlobalFree(ptr.cast());}
+        }
+        flags
+    }
+}
+
+fn missing_proxy(flags:(bool,bool)) -> String {
+    match flags {
+        (true,_)=>crate::tr!("检测到 Windows 自动配置脚本（PAC），未找到手动 HTTP 代理。IMAP 暂不支持 PAC，请联系管理员确认连接方式。","Windows uses a PAC script. IMAP requires a manual HTTP proxy. Check with your administrator."),
+        (_,true)=>crate::tr!("Windows 已开启自动检测，未找到手动 HTTP 代理。请向管理员确认代理是否支持 IMAP。","Windows auto-detection is on. No manual HTTP proxy was found. Ask your administrator about IMAP."),
+        _=>crate::tr!("未检测到 Windows 手动 HTTP 代理，请检查系统代理设置或选择直连。","No manual HTTP proxy was found. Check Windows settings or use a direct connection."),
+    }.into()
+}
+
+fn connection_error(host:&str,port:u16,e:&io::Error)->String {
+    let hint=match (e.kind(),e.raw_os_error()) {
+        (io::ErrorKind::TimedOut,_)=>crate::tr!("连接超时，请检查网络或确认是否允许 IMAP","Connection timed out. Check the network and IMAP access"),
+        (io::ErrorKind::ConnectionRefused,_)=>crate::tr!("连接被拒绝，请核对主机、端口和网络策略","Connection refused. Check host, port and network policy"),
+        (_,Some(11001|11004))=>crate::tr!("无法解析服务器地址，请核对主机名和 DNS","Cannot resolve the server. Check the hostname and DNS"),
+        _=>crate::tr!("无法连接邮件服务器，请检查网络或代理","Cannot reach the mail server. Check the network or proxy"),
+    };
+    format!("{hint}（{host}:{port}） · {e}")
+}
+
+pub(super) fn tls_error(port:u16,detail:&str)->String {
+    let hint=if detail.contains("10054"){
+        crate::tr!("TLS 握手被中断（10054）。当前网络可能限制 IMAP，请向管理员确认端口 {port} 是否可用。","TLS connection reset (10054). Ask your administrator whether IMAP port {port} is allowed.";)
+    }else if detail.contains("10060"){
+        crate::tr!("TLS 握手超时，请检查网络和代理是否支持 IMAP。","TLS timed out. Check network and proxy access to IMAP.").to_string()
+    }else{
+        crate::tr!("TLS 握手失败，请检查主机名、系统时间及证书信任。","TLS handshake failed. Check hostname, clock and certificate trust.").to_string()
+    };
+    format!("{hint} · {detail}")
+}
+
+#[test]
+fn mail_network_hints_distinguish_pac_reset_and_certificate(){
+    assert!(missing_proxy((true,true)).contains("PAC"));
+    assert!(missing_proxy((false,true)).contains("自动检测"));
+    assert!(tls_error(1993,"os error 10054").contains("1993"));
+    assert!(!tls_error(993,"bad certificate").contains("限制"));
+    assert!(connection_error("host",993,&io::ErrorKind::TimedOut.into()).contains("超时"));
 }
 
 fn windows_proxy() -> Option<String> {
@@ -25,7 +76,7 @@ fn windows_proxy() -> Option<String> {
 fn connect_tcp(endpoint: impl ToSocketAddrs) -> io::Result<TcpStream> {
     let addresses: Vec<_> = endpoint.to_socket_addrs()?.collect();
     let deadline = Instant::now() + TCP_CONNECT_TIMEOUT;
-    let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "没有可用的网络地址");
+    let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, crate::tr!("没有可用的网络地址", "No network addresses available"));
     for (index, address) in addresses.iter().enumerate() {
         let remaining = time_left(deadline)?;
         let timeout = remaining / (addresses.len() - index) as u32;
@@ -38,17 +89,17 @@ fn connect_tcp(endpoint: impl ToSocketAddrs) -> io::Result<TcpStream> {
 }
 
 fn connect_via_proxy(host: &str, port: u16, proxy: &str, handshake_timeout: Duration) -> Result<TcpStream, String> {
-    let proxy = url::Url::parse(proxy).map_err(|_| "Windows 系统代理地址无效")?;
+    let proxy = url::Url::parse(proxy).map_err(|_| crate::tr!("Windows 系统代理地址无效", "Invalid Windows proxy address"))?;
     if proxy.scheme() != "http" {
-        return Err("邮箱目前支持 HTTP 类型的 Windows 系统代理".into());
+        return Err(crate::tr!("邮箱目前支持 HTTP 类型的 Windows 系统代理", "Mail supports HTTP proxies only").into());
     }
     if !proxy.username().is_empty() || proxy.password().is_some() {
-        return Err("邮箱目前不支持代理认证".into());
+        return Err(crate::tr!("邮箱目前不支持代理认证", "Mail does not support proxy authentication").into());
     }
     if proxy.host().is_none() || proxy.path() != "/" || proxy.query().is_some() || proxy.fragment().is_some() {
-        return Err("Windows 系统代理地址无效".into());
+        return Err(crate::tr!("Windows 系统代理地址无效", "Invalid Windows proxy address").into());
     }
-    let connection_error = |error| format!("无法连接 Windows 系统代理：{error}");
+    let connection_error = |error| crate::tr!("无法连接 Windows 系统代理：{error}", "Could not connect to the Windows proxy: {error}";);
     let addresses = proxy.socket_addrs(|| None).map_err(connection_error)?;
     let mut stream = connect_tcp(addresses.as_slice()).map_err(connection_error)?;
     http_connect(&mut stream, host, port, handshake_timeout)?;
@@ -62,9 +113,9 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
 
 fn handshake_error(error: io::Error) -> String {
     if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
-        "Windows 系统代理握手超时".into()
+        crate::tr!("Windows 系统代理握手超时", "The Windows proxy handshake timed out").into()
     } else {
-        format!("Windows 系统代理握手失败：{error}")
+        crate::tr!("Windows 系统代理握手失败：{error}", "Windows proxy handshake failed: {error}";)
     }
 }
 
@@ -77,7 +128,7 @@ fn http_connect(stream: &mut TcpStream, host: &str, port: u16, timeout: Duration
         stream.set_write_timeout(Some(remaining)).map_err(handshake_error)?;
         let sent = stream.write(pending).map_err(handshake_error)?;
         if sent == 0 {
-            return Err("Windows 系统代理未接收 CONNECT 请求".into());
+            return Err(crate::tr!("Windows 系统代理未接收 CONNECT 请求", "The Windows proxy did not accept the CONNECT request").into());
         }
         pending = &pending[sent..];
     }
@@ -102,12 +153,12 @@ fn http_connect(stream: &mut TcpStream, host: &str, port: u16, timeout: Duration
         match status.filter(|_| matches!(version, b"HTTP/1.0" | b"HTTP/1.1")) {
             Some(200..=299) => return Ok(()),
             Some(100 | 102..=199) => header.clear(),
-            Some(407) => return Err("Windows 系统代理需要认证（407）".into()),
-            Some(status) => return Err(format!("Windows 系统代理拒绝连接（{status}）")),
-            None => return Err("Windows 系统代理响应无效".into()),
+            Some(407) => return Err(crate::tr!("Windows 系统代理需要认证（407）", "The Windows proxy requires authentication (407)").into()),
+            Some(status) => return Err(crate::tr!("Windows 系统代理拒绝连接（{status}）", "The Windows proxy refused the connection ({status})";)),
+            None => return Err(crate::tr!("Windows 系统代理响应无效", "Invalid response from the Windows proxy").into()),
         }
     }
-    Err("Windows 系统代理响应头过长".into())
+    Err(crate::tr!("Windows 系统代理响应头过长", "The Windows proxy response headers are too long").into())
 }
 
 #[cfg(test)]

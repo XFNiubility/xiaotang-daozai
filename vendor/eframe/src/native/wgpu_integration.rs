@@ -83,6 +83,7 @@ pub struct Viewport {
     actions_requested: HashSet<ActionRequested>,
     capture_deadline: Option<Instant>,
     root_surface_size: Option<[u32; 2]>,
+    immediate_frame: super::epi_integration::ImmediateFrame,
 
     /// `None` for sync viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
@@ -210,6 +211,7 @@ impl<'app> WgpuWinitApp<'app> {
         egui_ctx: &egui::Context,
         window: Window,
     ) -> Result<(Arc<Window>, egui_wgpu::winit::Painter)> {
+        super::winit_integration::install_windows_dpi_change_workaround(&window);
         #[allow(unsafe_code, unused_mut, unused_unsafe)]
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             egui_ctx.clone(),
@@ -341,6 +343,7 @@ impl<'app> WgpuWinitApp<'app> {
                 actions_requested: Default::default(),
                 capture_deadline: None,
                 root_surface_size: None,
+                immediate_frame: Default::default(),
                 viewport_ui_cb: None,
                 window: Some(window),
                 egui_winit: Some(egui_winit),
@@ -615,14 +618,16 @@ impl WgpuWinitRunning<'_> {
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
-                let Some(viewport) = viewports.get(&viewport_id) else {
+                let Some(viewport) = viewports.get_mut(&viewport_id) else {
                     return Ok(EventResult::Wait);
                 };
 
                 if viewport.viewport_ui_cb.is_none() {
+                    viewport.immediate_frame = Default::default();
+                    let parent = viewport.ids.parent;
                     // This will only happen if this is an immediate viewport.
                     // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                    if let Some(viewport) = viewports.get(&viewport.ids.parent) {
+                    if let Some(viewport) = viewports.get(&parent) {
                         if let Some(window) = viewport.window.as_ref() {
                             return Ok(EventResult::RepaintNext(window.id()));
                         }
@@ -640,11 +645,7 @@ impl WgpuWinitRunning<'_> {
                 if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
                     std::thread::sleep(delay);
                 }
-                let start = Instant::now();
-                if let Some(state) = &integration.frame.wgpu_render_state {
-                    let _ = state.device.poll(wgpu::Maintain::Poll);
-                }
-                start
+                Instant::now()
             });
             let Viewport {
                 viewport_ui_cb,
@@ -691,6 +692,7 @@ impl WgpuWinitRunning<'_> {
 
         // Runs the update, which could call immediate viewports,
         // so make sure we hold no locks here!
+        integration.frame.root_layered_only = false;
         let full_output = integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
 
         // ------------------------------------------------------------
@@ -714,6 +716,9 @@ impl WgpuWinitRunning<'_> {
         } = full_output;
 
         remove_viewports_not_in(viewports, painter, viewport_from_window, &viewport_output);
+        if !textures_delta.is_empty() {
+            for v in viewports.values_mut() { v.immediate_frame = Default::default(); }
+        }
 
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
@@ -732,7 +737,11 @@ impl WgpuWinitRunning<'_> {
         };
 
         let root_offset = integration.root_window_offset(viewport_id);
-        let mut clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        let upload_only = integration.frame.root_layered_only && viewport_id == ViewportId::ROOT
+            && !viewport.actions_requested.iter().any(|cmd| matches!(cmd, ActionRequested::Screenshot(_)))
+            && !viewport_output.get(&viewport_id).is_some_and(|out|
+                out.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Screenshot(_))));
+        let mut clipped_primitives = if upload_only { Vec::new() } else { egui_ctx.tessellate(shapes, pixels_per_point) };
         if viewport_id == ViewportId::ROOT {
             if let Some(offset) = root_offset {
                 super::epi_integration::translate_root_output(
@@ -768,27 +777,40 @@ impl WgpuWinitRunning<'_> {
                 true
             }
         });
+        let mut readback_region = None;
+        let mut has_pending_screenshot = false;
         if let Some(output) = viewport_output.get_mut(&viewport_id) {
             // 常规窗口命令在绘制后处理；翻页截图要在本帧提交，并且只提交一次。
             output.commands.retain(|cmd| {
                 if let egui::ViewportCommand::Screenshot(data) = cmd {
-                    if let Some(capture) = data.data.as_ref().and_then(|tag| tag.downcast_ref::<crate::InteractiveCapture>()) {
+                    if let Some(capture) = data
+                        .data
+                        .as_ref()
+                        .and_then(|tag| tag.downcast_ref::<crate::InteractiveCapture>())
+                    {
                         screenshot_commands.push(data.clone());
-                        viewport.capture_deadline = Some(capture.0);
+                        viewport.capture_deadline = Some(capture.deadline);
+                        readback_region = capture.region;
                         return false;
                     }
+                    has_pending_screenshot = true;
                 }
                 true
             });
         }
-        let vsync_secs = painter.paint_and_update_textures(
+        let vsync_secs = if upload_only {
+            painter.update_textures(&textures_delta);
+            0.0
+        } else { painter.paint_and_update_textures_with_readback_region(
             viewport_id,
             pixels_per_point,
             app.clear_color(&egui_ctx.style().visuals),
-            &clipped_primitives,
+            &mut clipped_primitives,
             &textures_delta,
             screenshot_commands,
-        );
+            readback_region.filter(|_| !has_pending_screenshot),
+            integration.frame.root_layered_only,
+        ) };
         #[cfg(all(windows, feature = "direct-composition"))]
         if let Some(error) = painter.take_direct_composition_error() {
             return Err(error.into());
@@ -902,6 +924,12 @@ impl WgpuWinitRunning<'_> {
                 if let Some(viewport_id) = viewport_id.filter(|&id| {
                     integration.root_window_offset(id).is_none()
                 }) {
+                    // Windows 启动时可能依次送来旧的默认尺寸和最终尺寸。只为当前客户区调整交换链。
+                    #[cfg(windows)]
+                    let physical_size = shared.viewports.get(&viewport_id)
+                        .and_then(|v| v.window.as_ref())
+                        .filter(|_| physical_size.width != 0 && physical_size.height != 0)
+                        .map_or(*physical_size, |window| window.inner_size());
                     if let (Some(width), Some(height)) = (
                         NonZeroU32::new(physical_size.width),
                         NonZeroU32::new(physical_size.height),
@@ -985,6 +1013,7 @@ impl Viewport {
 
         match egui_winit::create_window(egui_ctx, event_loop, &self.builder) {
             Ok(window) => {
+                super::winit_integration::install_windows_dpi_change_workaround(&window);
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
@@ -1090,6 +1119,9 @@ fn render_immediate_viewport(
         ..
     } = &mut *shared_mut;
 
+    if !textures_delta.is_empty() {
+        for v in viewports.values_mut() { v.immediate_frame = Default::default(); }
+    }
     let Some(viewport) = viewports.get_mut(&ids.this) else {
         return;
     };
@@ -1098,25 +1130,38 @@ fn render_immediate_viewport(
         return;
     };
 
-    {
-        profiling::scope!("set_window");
-        if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(window.clone()))) {
-            log::error!(
-                "when rendering viewport_id={:?}, set_window Error {err}",
-                ids.this
-            );
+    if window.is_minimized() == Some(true) {
+        // 最小化的窗口没有可用画面，每次取帧都会失败并重建交换链，单次 60 毫秒以上，
+        // 主窗口的动画跟着卡住。共享纹理仍要更新，绘制等恢复窗口后再做。
+        viewport.immediate_frame = Default::default();
+        painter.update_textures(&textures_delta);
+    } else if !viewport.immediate_frame.unchanged(window.inner_size().into(), pixels_per_point, &shapes) {
+        {
+            profiling::scope!("set_window");
+            if let Err(err) =
+                pollster::block_on(painter.set_window(ids.this, Some(window.clone())))
+            {
+                viewport.immediate_frame = Default::default();
+                log::error!(
+                    "when rendering viewport_id={:?}, set_window Error {err}",
+                    ids.this
+                );
+            }
+        }
+
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            &textures_delta,
+            vec![],
+        );
+        if !painter.last_presented() {
+            viewport.immediate_frame = Default::default();
         }
     }
-
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
-        ids.this,
-        pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        &textures_delta,
-        vec![],
-    );
 
     egui_winit.handle_platform_output(window, platform_output);
 
@@ -1229,6 +1274,7 @@ fn initialize_or_update_viewport<'a>(
                 actions_requested: HashSet::new(),
                 capture_deadline: None,
                 root_surface_size: None,
+                immediate_frame: Default::default(),
                 viewport_ui_cb,
                 window: None,
                 egui_winit: None,
@@ -1253,6 +1299,7 @@ fn initialize_or_update_viewport<'a>(
                 );
                 viewport.window = None;
                 viewport.egui_winit = None;
+                viewport.immediate_frame = Default::default();
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
                     log::error!(
                         "when rendering viewport_id={:?}, set_window Error {err}",
